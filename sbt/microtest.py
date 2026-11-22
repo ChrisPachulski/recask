@@ -58,7 +58,7 @@ def xreg(i: int) -> int:
 
 def assemble(asm: str) -> bytes:
     """Assemble arm64 asm to raw __text bytes via clang cross-assembler."""
-    with tempfile.TemporaryDirectory() as d:  # removed on exit: mkdtemp leaked 654k dirs (50 GiB)
+    with tempfile.TemporaryDirectory() as d:  # removed on exit: mkdtemp leaked one dir per call
         s = os.path.join(d, "s.s"); o = os.path.join(d, "s.o")
         open(s, "w").write(".text\n.globl _t\n_t:\n%s\n" % asm)
         subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", s, "-o", o], check=True, capture_output=True)
