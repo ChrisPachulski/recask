@@ -152,9 +152,13 @@ def native(src: str, raw: bytes, regs: dict, mem: bytes, hi: bytes, d: str) -> d
             "fpc": struct.unpack_from("<Q", out, 792)[0]}
 
 def run_case(case: dict) -> tuple[str, bool, str]:
+    """(name, ok, detail) of run_case_in, in a temp dir removed on exit: mkdtemp alone leaked one per case."""
+    with tempfile.TemporaryDirectory(prefix="m3a2cf_") as d:
+        return run_case_in(case, d)
+
+def run_case_in(case: dict, d: str) -> tuple[str, bool, str]:
     """(name, ok, detail): oracle vs native x0..x30 and no native fault; optional br-switch case count check (cases: exactly;
     not_cases: anything else, the table must not be decoded)."""
-    d = tempfile.mkdtemp(prefix="m3a2cf_")
     raw = assemble(case["asm"], d)
     regs = {**case.get("regs", {}), **{i: GUEST_BASE + CODE + v for i, v in case.get("code_regs", {}).items()}, 30: STOP}
     mem = case.get("mem", b"")

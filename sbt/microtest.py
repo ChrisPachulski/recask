@@ -58,11 +58,12 @@ def xreg(i: int) -> int:
 
 def assemble(asm: str) -> bytes:
     """Assemble arm64 asm to raw __text bytes via clang cross-assembler."""
-    d = tempfile.mkdtemp(); s = os.path.join(d, "s.s"); o = os.path.join(d, "s.o")
-    open(s, "w").write(".text\n.globl _t\n_t:\n%s\n" % asm)
-    subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", s, "-o", o], check=True, capture_output=True)
-    raw = subprocess.run(["/usr/bin/otool", "-arch", "arm64", "-s", "__TEXT", "__text", o],
-                         capture_output=True, text=True).stdout
+    with tempfile.TemporaryDirectory() as d:  # removed on exit: mkdtemp leaked 654k dirs (50 GiB)
+        s = os.path.join(d, "s.s"); o = os.path.join(d, "s.o")
+        open(s, "w").write(".text\n.globl _t\n_t:\n%s\n" % asm)
+        subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", s, "-o", o], check=True, capture_output=True)
+        raw = subprocess.run(["/usr/bin/otool", "-arch", "arm64", "-s", "__TEXT", "__text", o],
+                             capture_output=True, text=True).stdout
     by = bytearray()
     for line in raw.splitlines():
         parts = line.split()
@@ -102,14 +103,15 @@ def unpack_native(raw: bytes) -> tuple:
 # run native + oracle
 ###############
 def run_native(csrc: str, regs: dict, mem: bytes, vregs: dict) -> tuple:
-    d = tempfile.mkdtemp(); cpath = os.path.join(d, "m.c"); bpath = os.path.join(d, "m")
-    open(cpath, "w").write(RUNTIME + csrc + MAIN)
-    subprocess.run(["/usr/bin/clang", "-arch", "x86_64", "-w"] + CFLAGS + [cpath, "-o", bpath, "-lm"], check=True, capture_output=True)
-    inp = os.path.join(d, "in"); outp = os.path.join(d, "out"); minp = os.path.join(d, "min"); moutp = os.path.join(d, "mout")
-    open(inp, "wb").write(pack_state(regs, vregs)); open(minp, "wb").write(mem.ljust(0x10000, b"\0"))
-    subprocess.run([bpath, inp, minp, outp, moutp], check=True, timeout=RUN_TIMEOUT)
-    xs, sp, flags, v = unpack_native(open(outp, "rb").read())
-    return xs, sp, flags, v, open(moutp, "rb").read()
+    with tempfile.TemporaryDirectory() as d:  # removed on exit, even when a step raises
+        cpath = os.path.join(d, "m.c"); bpath = os.path.join(d, "m")
+        open(cpath, "w").write(RUNTIME + csrc + MAIN)
+        subprocess.run(["/usr/bin/clang", "-arch", "x86_64", "-w"] + CFLAGS + [cpath, "-o", bpath, "-lm"], check=True, capture_output=True)
+        inp = os.path.join(d, "in"); outp = os.path.join(d, "out"); minp = os.path.join(d, "min"); moutp = os.path.join(d, "mout")
+        open(inp, "wb").write(pack_state(regs, vregs)); open(minp, "wb").write(mem.ljust(0x10000, b"\0"))
+        subprocess.run([bpath, inp, minp, outp, moutp], check=True, timeout=RUN_TIMEOUT)
+        xs, sp, flags, v = unpack_native(open(outp, "rb").read())
+        return xs, sp, flags, v, open(moutp, "rb").read()
 
 def run_oracle(raw: bytes, regs: dict, mem: bytes, vregs: dict) -> tuple | None:
     mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
