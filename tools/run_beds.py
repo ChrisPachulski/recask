@@ -19,6 +19,7 @@ PUBLIC_BEDS = [
     ("fuzz_lift", ["tools/fuzz_lift.py", "--count=256"]),
     ("formal_z3", ["tests/formal/verify_lifter_z3.py"]),
     ("formal_send_cache", ["tests/formal/verify_send_cache_model.py"]),
+    ("mutate_lifter", ["tools/mutate_lifter.py"]),
     ("check_ab_exit", ["tests/perf/check_ab_exit.py"]),
     ("m3a2_cf", ["sbt/cases_m3a2_cf.py"]),
     ("adv", ["tests/adv/run_adv.py"]),
@@ -46,8 +47,8 @@ PUBLIC_BEDS = [
     ("m4a_ui2", ["tests/m4a_adv/run_ui2.py"]),
 ]
 FAST_BEDS = {"static", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
-             "fuzz_lift", "formal_z3", "formal_send_cache", "guestrt_layout", "m3a2_cf", "m6c_flags",
-             "fp16", "abi", "check_ab_exit"}                           # fast inner loop (< 1 min)
+             "fuzz_lift", "formal_z3", "formal_send_cache", "mutate_lifter", "guestrt_layout",
+             "m3a2_cf", "m6c_flags", "fp16", "abi", "check_ab_exit"}   # fast inner loop (~1 min)
 ASAN_BEDS = {"adv", "cxx", "cxx_adv", "objc", "objc_adv", "swift", "swift_adv", "m5b_cb", "m5b_dl",
              "dl", "msglookup", "send_cache", "uiguard"}               # host-runtime beds compatible with AddressSanitizer
 LOCAL_FILE = os.path.join(ROOT, "tools", "beds_local.txt")             # optional, one per line: cpu|gpu|after <name> <args ...>

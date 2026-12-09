@@ -10,7 +10,7 @@ Read `docs/how-it-works.md`, `docs/lifter.md`, `docs/limits.md`, and `docs/testi
   ```sh
   sbtenv/bin/python tools/check_static.py
   ```
-- Fast inner loop (static gate + all 5,193 Unicorn instruction microtests + 256-case fuzzer + 19 Z3 formal proofs + guestrt layout + CF/flags/FP16/ABI/gate, < 1 min):
+- Fast inner loop (static gate + all 5,203 Unicorn instruction microtests + 256-case fuzzer + 46 Z3 formal proofs + send-cache model checker + 16-mutant lifter mutation suite + guestrt layout + CF/flags/FP16/ABI/gate, ~80 s):
   ```sh
   sbtenv/bin/python tools/run_beds.py --fast
   ```
@@ -20,11 +20,11 @@ Read `docs/how-it-works.md`, `docs/lifter.md`, `docs/limits.md`, and `docs/testi
   sbtenv/bin/python tools/run_beds.py --asan
   GDYLD_SANITIZE=tsan sbtenv/bin/python tests/m7b/run_send_cache.py
   ```
-- Full regression suite (all 33 beds):
+- Full regression suite (all 34 beds):
   ```sh
   sbtenv/bin/python tools/run_beds.py
   ```
-- Fast host-runtime iteration after editing `sbt/gbridge.hpp`, `sbt/gobjc.hpp`, `sbt/gswift.hpp`, or `sbt/gvarargs.h` (skips re-lifting):
+- Fast host-runtime iteration after editing `sbt/gbridge*.hpp`, `sbt/gobjc*.hpp`, `sbt/gswift.hpp`, or `sbt/gvarargs.h` (skips re-lifting):
   ```sh
   sbtenv/bin/python tools/relink_host.py <out_dir>
   ```
@@ -33,11 +33,11 @@ Read `docs/how-it-works.md`, `docs/lifter.md`, `docs/limits.md`, and `docs/testi
 
 | Files touched | Minimum beds to run before claiming done |
 |---|---|
-| `sbt/cgen.py`, `sbt/lift_scalar.py`, `sbt/lift_neon.py`, `sbt/recompile.py` | `tools/run_beds.py --fast` |
-| `sbt/gbridge.hpp`, `sbt/gvarargs.h` | `static`, `adv`, `cxx`, `cxx_adv`, `dl`, `m5b_cb`, `m5b_dl`, `heapguard`, `abi`, `uiguard` |
-| `sbt/gobjc.hpp` | `static`, `objc`, `objc_adv`, `m6c_objc_cache`, `msglookup`, `send_cache`, `uiguard` |
-| `sbt/gswift.py`, `sbt/gswift_iface.py`, `sbt/gswift.hpp` | `static`, `swift`, `swift_adv`, `swift_adv_corpus`, `swift_link` |
-| `sbt/gdyld.py`, `sbt/macho.py` | `tools/run_beds.py --fast` plus `adv`, `cxx`, `objc`, `swift` |
+| `sbt/cgen.py`, `sbt/lift_scalar.py`, `sbt/lift_neon.py`, `sbt/recompile*.py` | `tools/run_beds.py --fast` |
+| `sbt/gbridge*.hpp`, `sbt/gvarargs.h` | `static`, `adv`, `cxx`, `cxx_adv`, `dl`, `m5b_cb`, `m5b_dl`, `heapguard`, `abi`, `uiguard` |
+| `sbt/gobjc*.hpp` | `static`, `objc`, `objc_adv`, `m6c_objc_cache`, `msglookup`, `send_cache`, `uiguard` |
+| `sbt/gswift*.py`, `sbt/gswift.hpp` | `static`, `swift`, `swift_adv`, `swift_adv_corpus`, `swift_link` |
+| `sbt/gdyld*.py`, `sbt/macho.py` | `tools/run_beds.py --fast` plus `adv`, `cxx`, `objc`, `swift` |
 
 ## Design & Coding Rules (Judgment)
 

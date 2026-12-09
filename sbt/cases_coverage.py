@@ -110,6 +110,17 @@ def excl_and_cf_cases() -> list[dict]:
          "regs": {0: 0x8000000000000000}},
         {"name": "tbnz not taken w", "asm": "tbnz w0, #31, 1f\nmov x1, #1\nret\n1:\nmov x1, #2\nret",
          "regs": {0: 0x7FFFFFFF}},
+        {"name": "rev32 x", "asm": "rev32 x0, x1\nret", "regs": {1: 0x0102030405060708}},
+        {"name": "rev16 x", "asm": "rev16 x0, x1\nret", "regs": {1: 0x0102030405060708}},
+        {"name": "cls x pos", "asm": "cls x0, x1\nret", "regs": {1: 0x0000000012345678}},
+        {"name": "cls x neg", "asm": "cls x0, x1\nret", "regs": {1: 0xFFFFFFFF80000000}},
+        {"name": "cls w zero", "asm": "cls w0, w1\nret", "regs": {1: 0}},
+        {"name": "cls w all1", "asm": "cls w0, w1\nret", "regs": {1: 0xFFFFFFFF}},
+        {"name": "sdiv w INT_MIN/-1", "asm": "sdiv w0, w1, w2\nret", "regs": {1: 0x80000000, 2: 0xFFFFFFFF}},
+        {"name": "unfused cset hi eq", "asm": "cmp x1, x2\nsbcs x0, x1, x2\ncset x4, hi\nret", "regs": {1: 42, 2: 42}},
+        {"name": "sbfx w neg zero-hi", "asm": "sbfx w0, w1, #0, #8\nret", "regs": {1: 0xFF}},
+        vcase("sqshl b sat 0<s<e", "sqshl v0.8b, v1.8b, v2.8b",
+              {1: (0xff01807fc040a060, 0), 2: (0x0606030301010202, 0)}),
     ]
 
 ###############

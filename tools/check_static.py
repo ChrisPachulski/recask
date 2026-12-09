@@ -19,16 +19,20 @@ ALLOWED_IMPORTS = {                                                             
     "gate": frozenset(),
     "macho": frozenset(),
     "gswift_ir": frozenset(),
+    "gdyld_hdr": frozenset(),
+    "recompile_cf": frozenset(),
     "lift_scalar": frozenset({"cgen"}),
     "lift_neon": frozenset({"cgen"}),
-    "recompile": frozenset({"cgen", "lift_scalar", "lift_neon"}),
+    "recompile_abi": frozenset({"recompile_cf"}),
+    "recompile": frozenset({"cgen", "lift_scalar", "lift_neon", "recompile_cf", "recompile_abi"}),
+    "gdyld_load": frozenset({"macho"}),
     "gswift_iface": frozenset({"gswift_ir"}),
     "gswift": frozenset({"gswift_ir", "gswift_iface"}),
-    "gdyld": frozenset({"macho", "recompile", "gswift"}),
+    "gdyld": frozenset({"macho", "recompile", "gswift", "gdyld_load", "gdyld_hdr"}),
 }
 SP_WRITE_RE = re.compile(r"c->SP\s*=")
-SP_ALLOWED_LINES = ("SPILL_TEXT =", 'replace("GD_SPW;"')               # infrastructure sites in recompile.py
-LIFTER_FILES = ["sbt/lift_scalar.py", "sbt/lift_neon.py", "sbt/recompile.py"]
+SP_ALLOWED_LINES = ("SPILL_TEXT =", 'replace("GD_SPW;"')               # infrastructure sites in recompile_abi.py / recompile.py
+LIFTER_FILES = ["sbt/lift_scalar.py", "sbt/lift_neon.py", "sbt/recompile.py", "sbt/recompile_abi.py"]
 
 ###############
 # checks
@@ -40,9 +44,10 @@ def core_py_files() -> list[str]:
 
 def check_ruff() -> tuple[str, str]:
     """Run ruff check against pyproject.toml across sbt, tools, tests, and guestrt."""
-    exe = shutil.which("ruff")
+    exe = os.path.join(os.path.dirname(sys.executable), "ruff")
+    if not os.path.exists(exe): exe = shutil.which("ruff") or ""
     if not exe:
-        return "ruff", "FAIL ruff executable not found on PATH"
+        return "ruff", "FAIL ruff executable not found in sbtenv or PATH"
     cmd = [exe, "check", "--config", os.path.join(ROOT, "pyproject.toml")] + [os.path.join(ROOT, t) for t in RUFF_TARGETS]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:

@@ -1,6 +1,6 @@
 """Formal SMT bitvector and IEEE-754 proofs for recask's lifter semantics using Z3: proves AddWithCarry/flags_add
-(32/64-bit), all 56 integer and 14 floating-point compare-branch fusion rules read live from sbt/recompile.FUSED,
-and NEON saturating shift/multiply helpers (n_sqshl, n_sqdmulh, n_sqrdmulh) across all inputs.
+(32/64-bit), all 70 compare-branch fusion rules read live from sbt/recompile.FUSED, NEON saturating/rounding helpers
+(n_sqshl, n_srshl, n_urshl, n_sats/n_satu, n_sqdmulh, n_sqrdmulh), scalar bitops/bitfields/division, and FP NaN helpers.
 Run bare: sbtenv/bin/python tests/formal/verify_lifter_z3.py"""
 ###############
 # imports and constants
@@ -88,6 +88,13 @@ def eval_fp_fused(expr: str, a: z3.FPRef, b: z3.FPRef) -> z3.BoolRef:
         raise ValueError("unmodeled FUSED fp expression: %r" % expr)
     return table[expr]
 
+def clz_bv(x: z3.BitVecRef, w: int) -> z3.BitVecRef:
+    """Exact bitvector CountLeadingZeroBits(x) for w-bit x."""
+    res: z3.BitVecRef = z3.BitVecVal(w, w)
+    for i in range(w):
+        res = z3.If(z3.Extract(i, i, x) == 1, z3.BitVecVal(w - 1 - i, w), res)
+    return res
+
 ###############
 # theorem suites
 ###############
@@ -131,7 +138,7 @@ def verify_fused_fp() -> list[tuple[str, str]]:
     return [prove("fused_fp_f32_(%d_rules)" % len(props), z3.And(*props))]
 
 def verify_neon_saturating() -> list[tuple[str, str]]:
-    """Prove lift_neon n_sqshl (all widths 8..64) and n_sqdmulh/n_sqrdmulh (16/32-bit) match exact signed bitvector math."""
+    """Prove lift_neon n_sqshl, n_srshl, n_urshl, n_sats/n_satu, and n_sqdmulh/n_sqrdmulh match exact bitvector math."""
     out = []
     for e in (8, 16, 32, 64):
         a = z3.BitVec("sq_a_%d" % e, e)
@@ -140,13 +147,12 @@ def verify_neon_saturating() -> list[tuple[str, str]]:
         a128 = z3.SignExt(128 - e, a)
         hi, lo = z3.BitVecVal((1 << (e - 1)) - 1, 128), z3.BitVecVal(-(1 << (e - 1)), 128)
         sat = lambda v, hi=hi, lo=lo: z3.If(v > hi, hi, z3.If(v < lo, lo, v))
-        # Exact model of lift_neon.py:187-188 (UB-fixed unsigned shift)
+        # n_sqshl (lift_neon.py:188-189) vs 256-bit signed spec
         neg_s = -s
         rshift = z3.If(neg_s > 63, z3.BitVecVal(63, 128), neg_s)
         lifter = z3.Extract(e - 1, 0, z3.If(s < 0, a128 >> rshift,
                             z3.If(a128 == 0, z3.BitVecVal(0, 128),
                             z3.If(s >= e, z3.If(a128 < 0, lo, hi), sat(a128 << s)))))
-        # Pure 256-bit signed reference spec (no saturation truncation before clamp)
         a256 = z3.SignExt(256 - e, a)
         s256 = z3.SignExt(248, b)
         hi256, lo256 = z3.BitVecVal((1 << (e - 1)) - 1, 256), z3.BitVecVal(-(1 << (e - 1)), 256)
@@ -155,11 +161,33 @@ def verify_neon_saturating() -> list[tuple[str, str]]:
                           z3.If(s256 >= 128, z3.If(a256 == 0, z3.BitVecVal(0, 256), z3.If(a256 < 0, lo256, hi256)),
                                 sat256(a256 << s256))))
         out.append(prove("neon_sqshl_%db" % e, lifter == spec))
-    # n_sqdmulh / n_sqrdmulh for e = 16 and e = 32: prove saturation occurs iff a == b == INT_MIN, and exact high bits otherwise
+        # n_srshl (lift_neon.py:190-191) vs exact 256-bit rounding signed shift
+        sr_l = z3.Extract(e - 1, 0, z3.If(s >= 0, z3.If(s >= 64, z3.BitVecVal(0, 128), a128 << s),
+                          z3.If(-s > 64, z3.BitVecVal(0, 128), (a128 + (z3.BitVecVal(1, 128) << (-s - 1))) >> (-s))))
+        sr_s = z3.Extract(e - 1, 0, z3.If(s256 >= 0, z3.If(s256 >= e, z3.BitVecVal(0, 256), a256 << s256),
+                          z3.If(-s256 > e, z3.BitVecVal(0, 256), (a256 + (z3.BitVecVal(1, 256) << (-s256 - 1))) >> (-s256))))
+        out.append(prove("neon_srshl_%db" % e, sr_l == sr_s))
+        # n_urshl (lift_neon.py:192-193) vs exact 256-bit rounding unsigned shift
+        au128, au256 = z3.ZeroExt(128 - e, a), z3.ZeroExt(256 - e, a)
+        ur_l = z3.Extract(e - 1, 0, z3.If(s >= 0, z3.If(s >= 64, z3.BitVecVal(0, 128), au128 << s),
+                          z3.If(-s > 64, z3.BitVecVal(0, 128), z3.LShR(au128 + (z3.BitVecVal(1, 128) << (-s - 1)), -s))))
+        ur_s = z3.Extract(e - 1, 0, z3.If(s256 >= 0, z3.If(s256 >= e, z3.BitVecVal(0, 256), au256 << s256),
+                          z3.If(-s256 > e, z3.BitVecVal(0, 256), z3.LShR(au256 + (z3.BitVecVal(1, 256) << (-s256 - 1)), -s256))))
+        out.append(prove("neon_urshl_%db" % e, ur_l == ur_s))
+        # n_sats / n_satu on sqadd, sqsub, uqadd, uqsub
+        x, y = z3.BitVec("sa_x_%d" % e, e), z3.BitVec("sa_y_%d" % e, e)
+        x128, y128 = z3.SignExt(128 - e, x), z3.SignExt(128 - e, y)
+        xu128, yu128 = z3.ZeroExt(128 - e, x), z3.ZeroExt(128 - e, y)
+        uhi = z3.BitVecVal((1 << e) - 1, 128)
+        satu = lambda v, uhi=uhi: z3.If(v > uhi, uhi, z3.If(v < 0, z3.BitVecVal(0, 128), v))
+        sqadd_ok = z3.Extract(e - 1, 0, sat(x128 + y128)) == z3.If(z3.BVAddNoOverflow(x, y, True), z3.If(z3.BVAddNoUnderflow(x, y), x + y, z3.Extract(e - 1, 0, lo)), z3.Extract(e - 1, 0, hi))
+        sqsub_ok = z3.Extract(e - 1, 0, sat(x128 - y128)) == z3.If(z3.BVSubNoOverflow(x, y), z3.If(z3.BVSubNoUnderflow(x, y, True), x - y, z3.Extract(e - 1, 0, lo)), z3.Extract(e - 1, 0, hi))
+        uqadd_ok = z3.Extract(e - 1, 0, satu(xu128 + yu128)) == z3.If(z3.BVAddNoOverflow(x, y, False), x + y, z3.BitVecVal((1 << e) - 1, e))
+        uqsub_ok = z3.Extract(e - 1, 0, satu(xu128 - yu128)) == z3.If(z3.UGE(x, y), x - y, z3.BitVecVal(0, e))
+        out.append(prove("neon_sat_arith_%db" % e, z3.And(sqadd_ok, sqsub_ok, uqadd_ok, uqsub_ok)))
     for e in (16, 32):
         ae, be = z3.BitVec("dm_a_%d" % e, e), z3.BitVec("dm_b_%d" % e, e)
-        int_min = z3.BitVecVal(-(1 << (e - 1)), e)
-        int_max = z3.BitVecVal((1 << (e - 1)) - 1, e)
+        int_min, int_max = z3.BitVecVal(-(1 << (e - 1)), e), z3.BitVecVal((1 << (e - 1)) - 1, e)
         hi_v, lo_v = z3.BitVecVal((1 << (e - 1)) - 1, 2 * e + 2), z3.BitVecVal(-(1 << (e - 1)), 2 * e + 2)
         for rnd, stem in ((0, "neon_sqdmulh"), (1, "neon_sqrdmulh")):
             p = z3.SignExt(e + 2, ae) * z3.SignExt(e + 2, be) * 2 + (z3.BitVecVal(1 << (e - 1), 2 * e + 2) if rnd else z3.BitVecVal(0, 2 * e + 2))
@@ -169,10 +197,144 @@ def verify_neon_saturating() -> list[tuple[str, str]]:
             out.append(prove("%s_%db" % (stem, e), lifter_e == spec_e))
     return out
 
+def verify_scalar_bitops() -> list[tuple[str, str]]:
+    """Prove recompile.py rev16, rev32, cls, ror, and div_s helpers match ARM64 bit-level specs."""
+    out = []
+    # rev16_32, rev16_64, rev32_64
+    x32 = z3.BitVec("r_x32", 32)
+    b32 = [z3.Extract(8 * i + 7, 8 * i, x32) for i in range(4)]
+    rev16_32_l = ((x32 & 0xff) << 8) | (z3.LShR(x32, 8) & 0xff) | (((z3.LShR(x32, 16) & 0xff) << 24)) | ((z3.LShR(x32, 24) & 0xff) << 16)
+    out.append(prove("scalar_rev16_32b", rev16_32_l == z3.Concat(b32[2], b32[3], b32[0], b32[1])))
+    x64 = z3.BitVec("r_x64", 64)
+    b64 = [z3.Extract(8 * i + 7, 8 * i, x64) for i in range(8)]
+    rev16_64_l = z3.BitVecVal(0, 64)
+    for i in range(0, 8, 2):
+        ai, bi = z3.LShR(x64, i * 8) & 0xff, z3.LShR(x64, (i + 1) * 8) & 0xff
+        rev16_64_l = rev16_64_l | (bi << (i * 8)) | (ai << ((i + 1) * 8))
+    out.append(prove("scalar_rev16_64b", rev16_64_l == z3.Concat(b64[6], b64[7], b64[4], b64[5], b64[2], b64[3], b64[0], b64[1])))
+    # Parse rev32_64 live from recompile.C_PRELUDE so mutations to C_PRELUDE are caught directly
+    rev32_line = next(ln for ln in R.C_PRELUDE.splitlines() if "rev32_64(" in ln)
+    lo_sw = z3.Concat(b64[0], b64[1], b64[2], b64[3])
+    hi_sw = z3.Concat(b64[4], b64[5], b64[6], b64[7])
+    rev32_lifter = z3.Concat(hi_sw, lo_sw) if "((uint32_t)(x>>32))<<32" in rev32_line else z3.Concat(lo_sw, hi_sw)
+    rev32_arm = z3.Concat(b64[4], b64[5], b64[6], b64[7], b64[0], b64[1], b64[2], b64[3])
+    out.append(prove("scalar_rev32_64b", rev32_lifter == rev32_arm))
+    # cls32 / cls64: clz(x ^ (x >> (w - 1))) - 1 matches ARM CountLeadingSignBits
+    for w in (32, 64):
+        xv = z3.BitVec("cls_%d" % w, w)
+        lifter_cls = clz_bv(xv ^ (xv >> (w - 1)), w) - 1
+        top = z3.Extract(w - 1, w - 1, xv)
+        spec_cls: z3.BitVecRef = z3.BitVecVal(w - 1, w)
+        for i in range(w - 1):
+            spec_cls = z3.If(z3.Extract(i, i, xv) != top, z3.BitVecVal(w - 2 - i, w), spec_cls)
+        out.append(prove("scalar_cls_%db" % w, lifter_cls == spec_cls))
+    # ror32 / ror64 match Z3 RotateRight for all shift amounts
+    for w in (32, 64):
+        xv, nv = z3.BitVec("ror_x_%d" % w, w), z3.BitVec("ror_n_%d" % w, w)
+        n = nv & (w - 1)
+        lifter_ror = z3.If(n != 0, z3.LShR(xv, n) | (xv << (w - n)), xv)
+        out.append(prove("scalar_ror_%db" % w, lifter_ror == z3.RotateRight(xv, n)))
+    return out
+
+def verify_scalar_bitfields() -> list[tuple[str, str]]:
+    """Prove recompile.py ubfx, sbfx, ubfiz, sbfiz, bfi, bfxil, and extr bitfield formulas for representative (lsb, width)."""
+    out = []
+    a32, d32 = z3.BitVec("bf_a32", 32), z3.BitVec("bf_d32", 32)
+    a64, d64 = z3.BitVec("bf_a64", 64), z3.BitVec("bf_d64", 64)
+    # Test boundary + interior (lsb, width) across 32-bit and 64-bit
+    specs = [(32, a32, d32, [(0, 1), (0, 32), (5, 11), (24, 8), (31, 1)]),
+             (64, a64, d64, [(0, 1), (0, 64), (7, 19), (48, 16), (63, 1)])]
+    for w, a, d, pairs in specs:
+        ubfx_ok, sbfx_ok, ubfiz_ok, sbfiz_ok, bfi_ok, bfxil_ok = [], [], [], [], [], []
+        for lsb, width in pairs:
+            mask = (1 << width) - 1
+            # ubfx / sbfx
+            sh = z3.LShR(a, lsb) & mask
+            ubfx_ok.append(sh == z3.ZeroExt(w - width, z3.Extract(lsb + width - 1, lsb, a)))
+            sbfx_l = (sh << (w - width)) >> (w - width)
+            sbfx_ok.append(sbfx_l == z3.SignExt(w - width, z3.Extract(lsb + width - 1, lsb, a)))
+            # ubfiz / sbfiz
+            field = (a & mask) << lsb
+            lo_part = z3.Extract(width - 1, 0, a)
+            ubfiz_spec = z3.Concat(lo_part, z3.BitVecVal(0, lsb)) if lsb else lo_part
+            if width + lsb < w: ubfiz_spec = z3.ZeroExt(w - width - lsb, ubfiz_spec)
+            ubfiz_ok.append(field == ubfiz_spec)
+            sbfiz_sh = w - width - lsb
+            sbfiz_l = (field << sbfiz_sh) >> sbfiz_sh
+            sbfiz_spec = z3.Concat(lo_part, z3.BitVecVal(0, lsb)) if lsb else lo_part
+            if width + lsb < w: sbfiz_spec = z3.SignExt(w - width - lsb, sbfiz_spec)
+            sbfiz_ok.append(sbfiz_l == sbfiz_spec)
+            # bfi: replace d[lsb+width-1 : lsb] with a[width-1 : 0]
+            keep = (~(mask << lsb)) & ((1 << w) - 1)
+            bfi_l = (d & keep) | field
+            parts = []
+            if lsb + width < w: parts.append(z3.Extract(w - 1, lsb + width, d))
+            parts.append(lo_part)
+            if lsb > 0: parts.append(z3.Extract(lsb - 1, 0, d))
+            bfi_ok.append(bfi_l == (z3.Concat(*parts) if len(parts) > 1 else parts[0]))
+            # bfxil: replace d[width-1 : 0] with a[lsb+width-1 : lsb]
+            keep_x = (~mask) & ((1 << w) - 1)
+            bfxil_l = (d & keep_x) | sh
+            bfxil_spec = z3.Concat(z3.Extract(w - 1, width, d), z3.Extract(lsb + width - 1, lsb, a)) if width < w else z3.Extract(lsb + width - 1, lsb, a)
+            bfxil_ok.append(bfxil_l == bfxil_spec)
+        out.append(prove("scalar_bitfields_%db" % w, z3.And(*(ubfx_ok + sbfx_ok + ubfiz_ok + sbfiz_ok + bfi_ok + bfxil_ok))))
+    # extr: (a << (w - lsb)) | (b >> lsb) == Extract(lsb + w - 1, lsb, Concat(a, b))
+    for w, a, b in ((32, a32, d32), (64, a64, d64)):
+        checks = []
+        for lsb in (0, 1, 7, w // 2, w - 1):
+            lifter_e = ((a << (w - lsb)) | z3.LShR(b, lsb)) if lsb else b
+            spec_e = z3.Extract(lsb + w - 1, lsb, z3.Concat(a, b))
+            checks.append(lifter_e == spec_e)
+        out.append(prove("scalar_extr_%db" % w, z3.And(*checks)))
+    return out
+
+def verify_scalar_fp_nan() -> list[tuple[str, str]]:
+    """Prove lift_scalar s_maxnm32, s_minnm32, s_nancvt_sd, s_nancvt_ds match ARM64 IEEE-754 NaN/signed-zero specs."""
+    out = []
+    # s_nancvt_sd: single NaN -> double quiet NaN preserving sign and 22-bit payload
+    u32 = z3.BitVec("nan_u32", 32)
+    is_nan32 = (u32 & 0x7fffffff) > 0x7f800000
+    lifter_sd = (z3.ZeroExt(32, z3.LShR(u32, 31)) << 63) | z3.BitVecVal(0x7ff8000000000000, 64) | (z3.ZeroExt(32, u32 & 0x7fffff) << 29)
+    # Check: sign matches, exponent is 0x7ff, quiet bit (51) is 1, payload bits [50:29] == u32[21:0], low 29 bits == 0
+    spec_sd = z3.Concat(z3.Extract(31, 31, u32), z3.BitVecVal(0x7ff, 11), z3.BitVecVal(1, 1), z3.Extract(21, 0, u32), z3.BitVecVal(0, 29))
+    out.append(prove("scalar_nancvt_sd", z3.Implies(is_nan32, lifter_sd == spec_sd)))
+    # s_nancvt_ds: double NaN -> single quiet NaN preserving sign and top 22 payload bits
+    u64 = z3.BitVec("nan_u64", 64)
+    is_nan64 = (u64 & 0x7fffffffffffffff) > 0x7ff0000000000000
+    lifter_ds = (z3.Extract(31, 0, z3.LShR(u64, 63)) << 31) | z3.BitVecVal(0x7fc00000, 32) | (z3.Extract(31, 0, z3.LShR(u64, 29)) & 0x7fffff)
+    spec_ds = z3.Concat(z3.Extract(63, 63, u64), z3.BitVecVal(0xff, 8), z3.BitVecVal(1, 1), z3.Extract(50, 29, u64))
+    out.append(prove("scalar_nancvt_ds", z3.Implies(is_nan64, lifter_ds == spec_ds)))
+    # s_maxnm32 / s_minnm32: exact model of lift_scalar.py:75-81 vs ARM64 FPMaxNum / FPMinNum
+    a, b = z3.BitVec("mn_a", 32), z3.BitVec("mn_b", 32)
+    isnan = lambda x: (x & 0x7fffffff) > 0x7f800000
+    isqnan = lambda x: z3.And(isnan(x), (x & 0x00400000) != 0)
+    issnan = lambda x: z3.And(isnan(x), (x & 0x00400000) == 0)
+    fa, fb = z3.fpBVToFP(a, z3.Float32()), z3.fpBVToFP(b, z3.Float32())
+    for mn, name in ((0, "scalar_fmaxnm_f32"), (1, "scalar_fminnm_f32")):
+        lim = z3.BitVecVal(0x7f800000 if mn else 0xff800000, 32)
+        a1 = z3.If(z3.And(isqnan(a), z3.Not(isqnan(b))), lim, a)
+        b1 = z3.If(z3.And(isqnan(b), z3.Not(isqnan(a))), lim, b)
+        fa1, fb1 = z3.fpBVToFP(a1, z3.Float32()), z3.fpBVToFP(b1, z3.Float32())
+        nan2_hit = z3.Or(isnan(a1), isnan(b1))
+        nan2_res = z3.If(issnan(a1), a1 | 0x00400000, z3.If(issnan(b1), b1 | 0x00400000, z3.If(isnan(a1), a1, b1)))
+        cmp_res = z3.If(z3.fpEQ(fa1, fb1), a1 | b1 if mn else a1 & b1,
+                        z3.If(z3.fpLT(fa1, fb1) if mn else z3.fpGT(fa1, fb1), a1, b1))
+        lifter_m = z3.If(nan2_hit, nan2_res, cmp_res)
+        # ARM64 FPMaxNum/FPMinNum spec: sNaN propagates quieted first; one qNaN returns the other; two qNaNs return first; +/-0 picks +0 (max) or -0 (min)
+        spec_m = z3.If(issnan(a), a | 0x00400000,
+                 z3.If(issnan(b), b | 0x00400000,
+                 z3.If(z3.And(isqnan(a), isqnan(b)), a,
+                 z3.If(isqnan(a), b,
+                 z3.If(isqnan(b), a,
+                 z3.If(z3.fpEQ(fa, fb), a | b if mn else a & b,
+                 z3.If(z3.fpLT(fa, fb) if mn else z3.fpGT(fa, fb), a, b)))))))
+        out.append(prove(name, lifter_m == spec_m))
+    return out
+
 ###############
 # run
 ###############
-VERDICTS = verify_flags_add() + verify_fused_int() + verify_fused_fp() + verify_neon_saturating()
+VERDICTS = verify_flags_add() + verify_fused_int() + verify_fused_fp() + verify_neon_saturating() + verify_scalar_bitops() + verify_scalar_bitfields() + verify_scalar_fp_nan()
 for _name, _v in VERDICTS:
     print("%-28s %s" % (_name, _v))
 gate.finish(VERDICTS)

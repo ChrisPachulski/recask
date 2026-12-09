@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 9 * * 0"   # weekly Sunday 09:00 UTC full ASan host-runtime sweep
+  workflow_dispatch:
+    inputs:
+      run_asan:
+        description: "Run the 13-bed --asan host-runtime suite"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: Static, Fast Loop, UBSan & TSan
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute SDK version
+        id: sdk
+        run: echo "ver=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Python venv (sbtenv)
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: sbtenv
+          key: sbtenv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt', 'requirements-dev.txt') }}
+
+      - name: Set up sbtenv
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          /usr/bin/python3 -m venv sbtenv
+          sbtenv/bin/pip install --upgrade pip
+          sbtenv/bin/pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Cache guest C++ runtime (guestrt/lib)
+        id: cache-guestrt
+        uses: actions/cache@v4
+        with:
+          path: guestrt/lib
+          key: guestrt-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
+
+      - name: Build guest C++ runtime
+        if: steps.cache-guestrt.outputs.cache-hit != 'true'
+        run: guestrt/build.sh
+
+      - name: Static gate (ruff, mypy, import DAG, invariants)
+        run: sbtenv/bin/python tools/check_static.py
+
+      - name: Fast inner loop (microtests, fuzzer, Z3, TLA+, mutation, layout, ABI)
+        run: sbtenv/bin/python tools/run_beds.py --fast --jobs=4
+
+      - name: UBSan on lifted microtests and fuzzer
+        env:
+          GDYLD_SANITIZE: ubsan
+        run: sbtenv/bin/python tools/run_beds.py --jobs=4 microtest_forms microtest_core microtest_m45 microtest_m67 fuzz_lift
+
+      - name: TSan on ObjC send cache
+        env:
+          GDYLD_SANITIZE: tsan
+        run: sbtenv/bin/python tests/m7b/run_send_cache.py
+
+      - name: Upload bed logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fast-bed-logs
+          path: tests/beds_logs/
+          if-no-files-found: ignore
+
+  asan:
+    name: ASan Host-Runtime Suite (13 beds)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_asan)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute SDK version
+        id: sdk
+        run: echo "ver=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Python venv (sbtenv)
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: sbtenv
+          key: sbtenv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt', 'requirements-dev.txt') }}
+
+      - name: Set up sbtenv
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          /usr/bin/python3 -m venv sbtenv
+          sbtenv/bin/pip install --upgrade pip
+          sbtenv/bin/pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Cache guest C++ runtime (guestrt/lib)
+        id: cache-guestrt
+        uses: actions/cache@v4
+        with:
+          path: guestrt/lib
+          key: guestrt-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
+
+      - name: Build guest C++ runtime
+        if: steps.cache-guestrt.outputs.cache-hit != 'true'
+        run: guestrt/build.sh
+
+      - name: Run 13-bed --asan preset
+        run: sbtenv/bin/python tools/run_beds.py --asan --jobs=4
+
+      - name: Upload bed logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-bed-logs
+          path: tests/beds_logs/
+          if-no-files-found: ignore

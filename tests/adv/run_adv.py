@@ -369,8 +369,11 @@ def decode_status(name: str, report: list[str]) -> str:
 
 
 def gbridge_printf(path: str) -> tuple[str, str]:
-    """(VA/S/RET macro lines, sp_printf body) read from gbridge.hpp; raises ValueError if missing."""
+    """(VA/S/RET macro lines, sp_printf body) read from gbridge.hpp and its local includes; raises ValueError if missing."""
+    base = os.path.dirname(path)
     text = open(path).read()
+    for inc in re.findall(r'^#include "(gbridge_\w+\.hpp)"', text, re.M):
+        text += "\n" + open(os.path.join(base, inc)).read()
     if '#include "gvarargs.h"' not in text:
         raise ValueError("gbridge.hpp no longer includes gvarargs.h")
     macros = "\n".join(ln for ln in text.splitlines() if re.match(r"^#define (?:VA|S|RET)\(", ln))
