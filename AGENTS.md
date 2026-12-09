@@ -17,6 +17,7 @@ Read `docs/how-it-works.md`, `docs/lifter.md`, `docs/limits.md`, and `docs/testi
 - Sanitizer verification (`GDYLD_SANITIZE=ubsan|asan|tsan`):
   ```sh
   GDYLD_SANITIZE=ubsan sbtenv/bin/python tools/run_beds.py microtest_forms microtest_core microtest_m45 microtest_m67 fuzz_lift
+  sbtenv/bin/python tools/run_beds.py --asan
   GDYLD_SANITIZE=tsan sbtenv/bin/python tests/m7b/run_send_cache.py
   ```
 - Full regression suite (all 33 beds):

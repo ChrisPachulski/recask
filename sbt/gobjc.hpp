@@ -1245,9 +1245,13 @@ static void objc_load_image(int k) {                          /* load_images: cl
 }
 /* the guest branched to a host IMP (methodForSelector:, method_getImplementation): typed from the method of the receiver's
    class (or a superclass) that has this implementation; x0 and x1 are checked to be a readable object and a selector */
+static bool read_mem(uint64_t a, void* dst, size_t n) {
+  vm_size_t got = 0;
+  return a >= 4096 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)dst, &got) == KERN_SUCCESS && got == n;
+}
 static bool readable(uint64_t a, size_t n) {
-  unsigned char b[16]; vm_size_t got = 0;
-  return a >= 4096 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)b, &got) == KERN_SUCCESS && got == n;
+  unsigned char b[16];
+  return n <= sizeof b && read_mem(a, b, n);
 }
 static bool host_imp_call(CPU* c, uint64_t a) {
   if (uint64_t s = tget(IMPSIG, a)) {                         /* an IMP the runtime API handed back from a typed method */
@@ -1275,6 +1279,42 @@ static bool host_imp_call(CPU* c, uint64_t a) {
   return false;
 }
 static IMP imp_in(uint64_t imp, const char* types, SEL sel) { return in_guest(imp) ? meth_imp(imp, types, sel) : gd::to_host_fn<IMP>(imp); }
+static char* cfstr_utf8(const void* s) {
+  if (!s) return nullptr;
+  using GetPtr = const char* (*)(const void*, uint32_t);
+  using GetLen = long (*)(const void*);
+  using MaxSz = long (*)(long, uint32_t);
+  using GetCStr = unsigned char (*)(const void*, char*, long, uint32_t);
+  static GetPtr p_ptr = (GetPtr)dlsym(RTLD_DEFAULT, "CFStringGetCStringPtr");
+  static GetLen p_len = (GetLen)dlsym(RTLD_DEFAULT, "CFStringGetLength");
+  static MaxSz p_max = (MaxSz)dlsym(RTLD_DEFAULT, "CFStringGetMaximumSizeForEncoding");
+  static GetCStr p_get = (GetCStr)dlsym(RTLD_DEFAULT, "CFStringGetCString");
+  if (!p_len || !p_max || !p_get) die("CFString format bridge: CoreFoundation is not loaded", 0);
+  const uint32_t utf8_enc = 0x08000100u;                      /* kCFStringEncodingUTF8 */
+  if (p_ptr) if (const char* p = p_ptr(s, utf8_enc)) return strdup(p);
+  long cap = p_max(p_len(s), utf8_enc) + 1;
+  char* buf = (char*)malloc((size_t)cap);
+  if (!buf || !p_get(s, buf, cap, utf8_enc)) { free(buf); die("CFString format bridge: CFStringGetCString failed", 0); }
+  return buf;
+}
+static uint64_t cfstr_create_fmt(uint64_t alloc, uint64_t opts, uint64_t fmt, const uint64_t* va) {
+  using F = const void* (*)(const void*, const void*, const void*, gd::VaPtr);
+  static F f = (F)dlsym(RTLD_DEFAULT, "CFStringCreateWithFormatAndArguments");
+  if (!f) die("CFStringCreateWithFormatAndArguments: CoreFoundation is not loaded", 0);
+  char* fs = cfstr_utf8((const void*)(uintptr_t)fmt);
+  FArgs fa; fmt_args(fs, va, fa); free(fs);
+  NVaBuf b;
+  return (uint64_t)(uintptr_t)f((const void*)(uintptr_t)alloc, (const void*)(uintptr_t)opts, (const void*)(uintptr_t)fmt, fa_valist(fa, b));
+}
+static void cfstr_append_fmt(uint64_t str, uint64_t opts, uint64_t fmt, const uint64_t* va) {
+  using F = void (*)(void*, const void*, const void*, gd::VaPtr);
+  static F f = (F)dlsym(RTLD_DEFAULT, "CFStringAppendFormatAndArguments");
+  if (!f) die("CFStringAppendFormatAndArguments: CoreFoundation is not loaded", 0);
+  char* fs = cfstr_utf8((const void*)(uintptr_t)fmt);
+  FArgs fa; fmt_args(fs, va, fa); free(fs);
+  NVaBuf b;
+  f((void*)(uintptr_t)str, (const void*)(uintptr_t)opts, (const void*)(uintptr_t)fmt, fa_valist(fa, b));
+}
 static void nslogv(uint64_t fmt, const uint64_t* va) {        /* NSLog with the guest's slots as a native va_list */
   using F = void (*)(id, gd::VaPtr);
   static F f = (F)dlsym(RTLD_DEFAULT, "NSLogv");
@@ -1286,8 +1326,10 @@ static void nslogv(uint64_t fmt, const uint64_t* va) {        /* NSLog with the 
 }  // namespace go
 
 static void gobjc_hostify(uint64_t blk, const char* decl) { go::hostify_blk(blk, true, decl); }
-static bool gobjc_guest_block(uint64_t b) {                   /* any value: read only when mapped */
-  return go::readable(b, 8) && go::is_blk(b) && go::readable(b + 16, 8) && in_guest(((const go::Lit*)(uintptr_t)b)->invoke);
+static bool gobjc_guest_block(uint64_t b) {                   /* any value: read through vm_read_overwrite only */
+  if (b < 4096 || (b & 1) || (b >> 63)) return false;
+  uint64_t isa = 0, inv = 0;
+  return go::read_mem(b, &isa, 8) && go::blk_isa((const void*)(uintptr_t)isa) && go::read_mem(b + 16, &inv, 8) && in_guest(inv);
 }
 static uint64_t gobjc_target(uint64_t code) { return go::clo_target(code); }
 static void gobjc_boundary_throw() { go::boundary_throw(); }
@@ -1375,5 +1417,9 @@ static void sp_objc_unsafeClaimAutoreleasedReturnValue(CPU* c, int) {   /* +0 re
 }
 static void sp_NSLog(CPU* c, int) { go::nslogv(c->X[0], VA(c->SP)); }
 static void sp_NSLogv(CPU* c, int) { go::nslogv(c->X[0], VA(c->X[1])); }
+static void sp_CFStringCreateWithFormat(CPU* c, int) { c->X[0] = go::cfstr_create_fmt(c->X[0], c->X[1], c->X[2], VA(c->SP)); }
+static void sp_CFStringCreateWithFormatAndArguments(CPU* c, int) { c->X[0] = go::cfstr_create_fmt(c->X[0], c->X[1], c->X[2], VA(c->X[3])); }
+static void sp_CFStringAppendFormat(CPU* c, int) { go::cfstr_append_fmt(c->X[0], c->X[1], c->X[2], VA(c->SP)); }
+static void sp_CFStringAppendFormatAndArguments(CPU* c, int) { go::cfstr_append_fmt(c->X[0], c->X[1], c->X[2], VA(c->X[3])); }
 static void sp_swprintf(CPU* c, int) { RET(gswfmt((wchar_t*)(uintptr_t)c->X[0], (size_t)c->X[1], (const wchar_t*)(uintptr_t)c->X[2], VA(c->SP))); }
 static void sp_vswprintf(CPU* c, int) { RET(gswfmt((wchar_t*)(uintptr_t)c->X[0], (size_t)c->X[1], (const wchar_t*)(uintptr_t)c->X[2], VA(c->X[3]))); }

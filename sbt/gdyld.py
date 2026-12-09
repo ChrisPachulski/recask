@@ -178,6 +178,12 @@ SPECIAL = {"_printf": "sp_printf", "_fprintf": "sp_fprintf", "_vprintf": "sp_vpr
            "__Block_copy": "sp_Block_copy", "__Block_object_assign": "sp_Block_object_assign",    # guest blocks become host blocks
            "_AudioUnitSetProperty": "sp_AudioUnitSetProperty",                                    # a render / input callback inside the data buffer
            "_NSLog": "sp_NSLog", "_NSLogv": "sp_NSLogv", "_swprintf": "sp_swprintf", "_vswprintf": "sp_vswprintf",
+           "_CFStringCreateWithFormat": "sp_CFStringCreateWithFormat",
+           "_CFStringCreateWithFormatAndArguments": "sp_CFStringCreateWithFormatAndArguments",
+           "_CFStringAppendFormat": "sp_CFStringAppendFormat",
+           "_CFStringAppendFormatAndArguments": "sp_CFStringAppendFormatAndArguments",
+           "_fts_open": "sp_fts_open", "_fts_read": "sp_fts_read", "_fts_children": "sp_fts_children",
+           "_fts_close": "sp_fts_close", "_fts_set": "sp_fts_set",
            "___sprintf_chk": "sp_sprintf_chk", "___snprintf_chk": "sp_snprintf_chk", "___vsprintf_chk": "sp_vsprintf_chk",
            "___vsnprintf_chk": "sp_vsnprintf_chk", "__NSGetExecutablePath": "sp_NSGetExecutablePath",   # the guest's path
            "_objc_autoreleaseReturnValue": "sp_objc_autoreleaseReturnValue",                 # ARC return handoff, guest to guest

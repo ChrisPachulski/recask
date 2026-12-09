@@ -90,7 +90,8 @@ def plan(root: str) -> dict[str, list[tuple[str, list[str], list[str]]]]:
         "sinit": dylib("sinit", "sinit", ["sinit_lib.cpp"]) + exe("sinit", ["sinit_main.cpp", lib("sinit", "sinit")]),
         "uncaught": exe("uncaught", ["uncaught.cpp"]),
         "loud_ucontext": exe("loud_ucontext", ["loud_ucontext.c"], ["-Wno-deprecated-declarations"]),
-        "hostframe": exe("hostframe", ["hostframe.cpp"]),
+        "hostframe": exe("hostframe", ["hostframe.cpp"],
+                         ["-fsanitize=address"] if os.environ.get("GDYLD_SANITIZE") == "asan" and root.endswith("/x86_64") else []),
         "tls_align": exe("tls_align", ["tls_align.cpp"]),
     }
 

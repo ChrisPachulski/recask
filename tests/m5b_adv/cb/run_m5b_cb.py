@@ -17,8 +17,7 @@ SDK = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=Tru
 CC = ["clang", "-isysroot", SDK, "-mmacosx-version-min=13", "-O1", "-w", "-fobjc-arc", "-framework", "Foundation"]
 CXX = ["-std=c++17", "-nostdinc++", "-isystem", os.path.join(SDK, "usr", "include", "c++", "v1"), "-lc++"]
 EXTRA = {"c4_coretext": ["-framework", "CoreText"]}
-KNOWN = {"c1_cfuncs": "a variadic function with no bridge, CFStringCreateWithFormat (docs/limits.md)",
-         "c5_fts": "callback pointer identity: fts_open stores the bridge, not the guest comparator (docs/limits.md)"}
+KNOWN: dict[str, str] = {}
 ARGV_CASES = {"c3_exc": [["uncaught"]], "c5_fts": [["nocmp"]], "c6_exit_flush": [["fopen"], ["funopen"]]}
 RUN_TIMEOUT = 120                                              # seconds per run
 SRCS = sorted(glob.glob(os.path.join(HERE, "c*.m")) + glob.glob(os.path.join(HERE, "c*.mm")))
@@ -33,7 +32,8 @@ def build(name: str, arch: str) -> tuple[str, str]:
     os.makedirs(d, exist_ok=True)
     src = next(p for p in SRCS if os.path.splitext(os.path.basename(p))[0] == name)
     exe = os.path.join(d, name)
-    r = subprocess.run(CC + (CXX if src.endswith(".mm") else []) + EXTRA.get(name, []) + ["-arch", arch, src, "-o", exe],
+    asan = ["-fsanitize=address"] if arch == "x86_64" and name == "c3_exc" and os.environ.get("GDYLD_SANITIZE") == "asan" else []
+    r = subprocess.run(CC + (CXX if src.endswith(".mm") else []) + EXTRA.get(name, []) + asan + ["-arch", arch, src, "-o", exe],
                        capture_output=True, text=True, timeout=300)
     return exe, r.stderr[-1500:] if r.returncode else ""
 

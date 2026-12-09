@@ -12,12 +12,12 @@ Most runners write their builds to a `build/` or `build_*/` directory next to th
 ## Run the beds
 
 ```sh
-sbtenv/bin/python tools/run_beds.py [--fast] [--jobs=N] [--log=<dir>] [bed names ...]
+sbtenv/bin/python tools/run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [bed names ...]
 ```
 
-With no names it runs every bed, 4 at a time (`--jobs`), and writes one log per bed to `tests/beds_logs/` (`--log`). `--fast` runs the static gate, all four batched instruction microtest beds, and the fast control-flow/flags/FP16/ABI/gate beds.
+With no names it runs every bed, 4 at a time (`--jobs`), and writes one log per bed to `tests/beds_logs/` (`--log`). `--fast` runs the static gate, all four batched instruction microtest beds, and the fast control-flow/flags/FP16/ABI/gate beds. `--asan` runs the 13 ASan-compatible host-runtime beds under `GDYLD_SANITIZE=asan` with `ASAN_OPTIONS=handle_sigbus=0`.
 It prints one line per bed (name, exit status, seconds, and the last line of its log that looks like a summary), then a total line that lists the beds that exited nonzero.
-Every bed exits 1 when a case fails, and `run_beds.py` exits 1 when any bed does. A case passes on MATCH, LOUD-OK, LIMIT, LIMIT-FIXED, PASS or OK; a run that timed out never matches, even when the native run timed out too. The only failures allowed are the known gaps a runner lists with their reason (`m5b_cb`: `c1_cfuncs` and `c5_fts`, both in [limits.md](limits.md)). Each bed ends with a `gate:` line naming what failed (`sbt/gate.py`).
+Every bed exits 1 when a case fails, and `run_beds.py` exits 1 when any bed does. A case passes on MATCH, LOUD-OK, LIMIT, LIMIT-FIXED, PASS or OK; a run that timed out never matches, even when the native run timed out too. Each bed ends with a `gate:` line naming what failed (`sbt/gate.py`).
 
 | Bed | Runner | What it checks |
 |---|---|---|
@@ -38,7 +38,7 @@ Every bed exits 1 when a case fails, and `run_beds.py` exits 1 when any bed does
 | `swift_link` | `tests/swift_adv/run_link_checks.py` | Weak Swift imports and the same Swift symbol imported from two host dylibs. |
 | `uiguard` | `tests/uiguard/run_uiguard.py` | Every window-server, AppKit-UI and GPU case stops loudly before its call; a Foundation-only case still runs. |
 | `dl`, `m5b_dl` | `tests/dl/run_dl.py`, `tests/m5b_adv/dl/run_m5b_dl.py` | Guest `dlopen` and `dlsym`, including an arm64 image outside the load graph. |
-| `m5b_cb` | `tests/m5b_adv/cb/run_m5b_cb.py` | Guest callbacks that host code calls (libc, CoreFoundation and Foundation callback tables, later calls from other threads), against the native build. Two cases mismatch on the known gaps in [limits.md](limits.md): `c1_cfuncs` (a variadic function with no bridge) and `c5_fts` (callback pointer identity). |
+| `m5b_cb` | `tests/m5b_adv/cb/run_m5b_cb.py` | Guest callbacks that host code calls (libc, CoreFoundation and Foundation callback tables, later calls from other threads), against the native build. |
 | `fp16` | `tests/fp16/run_fp16_loud.py` | Half-precision `fcmp` and `scvtf`/`ucvtf` stay unsupported instead of being lifted as single precision. |
 | `msglookup` | `tests/m7b/run_msglookup.py` | The `objc_msgLookup` thunks, natively on the host. |
 | `send_cache` | `tests/m7b/run_send_cache.py` | One send site under swizzling, method changes, forwarding, KVO and two threads, against the native build. |

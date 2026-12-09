@@ -236,12 +236,14 @@ static int host_vwt_call(CPU* c, uint64_t a) {
   static const int MDREG[14] = {2, 1, 2, 2, 2, 2, 2, 3, -1, -1, -1, 1, 1, 2};
   for (int s = 0; s < 14; s++) {
     if (MDREG[s] < 0) continue;
-    uint64_t md = c->X[MDREG[s]];
-    if (!go::readable(md - 8, 8)) continue;                   /* guest or host metadata; a host VWT either way */
-    uint64_t vwt = *(const uint64_t*)(uintptr_t)(md - 8);
-    if (!go::readable(vwt + 8 * s, 8) || *(const uint64_t*)(uintptr_t)(vwt + 8 * s) != a) continue;   /* readable(): at most 16 bytes */
-    if (s >= 11 && !(*(const uint32_t*)(uintptr_t)(vwt + 80) & GSW_VWT_ENUM)) continue;
-    if (in_guest(vwt)) continue;                              /* a host VWT is the host's (image or runtime-instantiated), never guest data */
+    uint64_t md = c->X[MDREG[s]], vwt = 0, fn = 0;
+    if (md < 4096 + 8 || !go::read_mem(md - 8, &vwt, 8)) continue;   /* guest or host metadata; a host VWT either way */
+    if (in_guest(vwt)) continue;                                     /* a host VWT is the host's (image or runtime-instantiated), never guest data */
+    if (!go::read_mem(vwt + 8 * (uint64_t)s, &fn, 8) || fn != a) continue;
+    if (s >= 11) {
+      uint32_t fl = 0;
+      if (!go::read_mem(vwt + 80, &fl, 4) || !(fl & GSW_VWT_ENUM)) continue;
+    }
     if (trace) fprintf(stderr, "gsw: host value witness %d of %llx\n", s, (unsigned long long)md), trace_call("vwt", c);
     vwt_run(c, a, s);
     return s;

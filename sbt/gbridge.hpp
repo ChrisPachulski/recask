@@ -31,6 +31,7 @@
 #include <limits.h>
 #include <malloc/malloc.h>
 #include <mach/mach.h>
+#include <fts.h>
 
 typedef void (*gfn)(CPU*);
 #if __OBJC__
@@ -1914,6 +1915,51 @@ static void sp_sigaction(CPU* c, int) {                       /* the handler sit
   RET(r);
 }
 
+/* fts_open/fts_read/fts_children: FTS exposes fts_compar directly in a host-owned struct (in a union with fts_compar_b).
+   Preserve the guest's comparator pointer in fts_compar whenever control is in guest code, swapping in the typed native
+   closure only for the duration of the host libc call (restored via RAII even on unwind). */
+using FtsCmp = int (*)(const FTSENT**, const FTSENT**);
+using FtsField = decltype(FTS::fts_compar);
+static bool fts_is_block(const FTS* f) {
+#ifdef FTS_BLOCK_COMPAR
+  return (f->fts_options & FTS_BLOCK_COMPAR) != 0;
+#else
+  (void)f; return false;
+#endif
+}
+struct FtsSwap {
+  FTS* f; uint64_t g; uint64_t h;
+  FtsSwap(FTS* fts) : f(fts), g(0), h(0) {
+    if (!f || fts_is_block(f)) return;
+    uint64_t cur = (uint64_t)(uintptr_t)f->fts_compar;
+    if (!guest_code(cur)) return;
+    g = cur; h = (uint64_t)(uintptr_t)gd::to_host_fn<FtsCmp>(cur);
+    f->fts_compar = reinterpret_cast<FtsField>((uintptr_t)h);
+  }
+  ~FtsSwap() {
+    if (g && (uint64_t)(uintptr_t)f->fts_compar == h) f->fts_compar = reinterpret_cast<FtsField>((uintptr_t)g);
+  }
+};
+static void sp_fts_open(CPU* c, int) {
+  uint64_t g = c->X[2];
+  FTS* f = fts_open((char* const*)(uintptr_t)c->X[0], (int)c->X[1], gd::to_host_fn<FtsCmp>(g));
+  if (f && !fts_is_block(f) && guest_code(g))
+    f->fts_compar = reinterpret_cast<FtsField>((uintptr_t)g);
+  c->X[0] = (uint64_t)(uintptr_t)f;
+}
+static void sp_fts_read(CPU* c, int) {
+  FTS* f = (FTS*)(uintptr_t)c->X[0];
+  FtsSwap sw(f);
+  c->X[0] = (uint64_t)(uintptr_t)fts_read(f);
+}
+static void sp_fts_children(CPU* c, int) {
+  FTS* f = (FTS*)(uintptr_t)c->X[0];
+  FtsSwap sw(f);
+  c->X[0] = (uint64_t)(uintptr_t)fts_children(f, (int)c->X[1]);
+}
+static void sp_fts_close(CPU* c, int) { RET(fts_close((FTS*)(uintptr_t)c->X[0])); }
+static void sp_fts_set(CPU* c, int) { RET(fts_set((FTS*)(uintptr_t)c->X[0], (FTSENT*)(uintptr_t)c->X[1], (int)c->X[2])); }
+
 /* AudioUnitSetProperty: kAudioUnitProperty_SetRenderCallback (23) and kAudioOutputUnitProperty_SetInputCallback (2005)
    pass an AURenderCallbackStruct {inputProc, inputProcRefCon} through the untyped data buffer, so CoreAudio would call
    the guest's inputProc natively; it is bridged on a host copy as AURenderCallback (unit, flags, time stamp, bus, frame
@@ -2125,7 +2171,7 @@ extern "C" void dispatch(CPU* c, uint64_t a) {
   if (const char* ui = ui_code((const void*)(uintptr_t)a)) die_name(GD_UI_MARK ": the guest branched into this framework's code", ui);
   bool done = false;
   int vs = -1;
-  go::host_side(c, [&] { done = go::host_block_call(c, a) || go::host_imp_call(c, a) || (vs = gsw::host_vwt_call(c, a)) >= 0 || go::eh_call(c, a); });
+  go::host_side(c, [&] { done = go::eh_call(c, a) || go::host_block_call(c, a) || go::host_imp_call(c, a) || (vs = gsw::host_vwt_call(c, a)) >= 0; });
   if (vs >= 0) npair_add(a, nullptr, vs);                     /* the next calls skip the search (gd_native_pair, npair_find) */
   if (done) return;                                           /* a host block's invoke, a host IMP (exact method match), a host value witness, libobjc's EH vtable */
   if (gd::zone_slot(a)) { dispatch(c, a); return; }           /* a malloc zone's function slot, bridged by its type */
@@ -2161,6 +2207,7 @@ extern "C" int backtrace(void**, int); extern "C" void backtrace_symbols_fd(void
    the front of the zone list, as Mozilla's allocator does) and hands every other size to the system zone it displaced. */
 #include <malloc/malloc.h>
 #include <mach/mach.h>
+#include <fts.h>
 namespace gh {
 enum { BT = 10 };
 struct Meta { uint32_t size, state; uint64_t user; void* abt[BT]; void* fbt[BT]; };   /* state 0 unused, 1 live, 2 freed */

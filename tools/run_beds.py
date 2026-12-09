@@ -1,6 +1,6 @@
 """Runs the main bed list in parallel workers (GPU beds afterwards, one at a time), one log per bed, and prints each
 bed's exit, seconds and summary line. Extra beds (tools/beds_local.txt, optional) run after the
-built-in ones. Usage: run_beds.py [--fast] [--jobs=N] [--log=<dir>] [bed names ...] (default: all, 4 jobs).
+built-in ones. Usage: run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [bed names ...] (default: all, 4 jobs).
 Every runner exits 1 when a case fails (sbt/gate.py; known gaps are listed in the runner); exit 1 if any bed exited nonzero."""
 ###############
 # imports and constants
@@ -47,32 +47,45 @@ PUBLIC_BEDS = [
 ]
 FAST_BEDS = {"static", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
              "fuzz_lift", "formal_z3", "formal_send_cache", "guestrt_layout", "m3a2_cf", "m6c_flags",
-             "fp16", "abi", "check_ab_exit"}   # fast inner loop (< 1 min)
-LOCAL_FILE = os.path.join(ROOT, "tools", "beds_local.txt")            # optional, one per line: cpu|gpu|after <name> <args ...>
+             "fp16", "abi", "check_ab_exit"}                           # fast inner loop (< 1 min)
+ASAN_BEDS = {"adv", "cxx", "cxx_adv", "objc", "objc_adv", "swift", "swift_adv", "m5b_cb", "m5b_dl",
+             "dl", "msglookup", "send_cache", "uiguard"}               # host-runtime beds compatible with AddressSanitizer
+LOCAL_FILE = os.path.join(ROOT, "tools", "beds_local.txt")             # optional, one per line: cpu|gpu|after <name> <args ...>
 LOCAL = [l.split() for l in (open(LOCAL_FILE) if os.path.exists(LOCAL_FILE) else []) if l.strip() and not l.lstrip().startswith("#")]
 BEDS = PUBLIC_BEDS + [(r[1], r[2:]) for r in LOCAL if r[0] == "cpu"]
-GPU_BEDS = [(r[1], r[2:]) for r in LOCAL if r[0] == "gpu"]            # run one at a time after the CPU beds
+GPU_BEDS = [(r[1], r[2:]) for r in LOCAL if r[0] == "gpu"]             # run one at a time after the CPU beds
 AFTER = {r[1]: r[2:] for r in LOCAL if r[0] == "after"}                # a follow-on step that needs its bed's build
 SUMMARY = re.compile(r"^gate:|summary|RESULT|ALL PASS|ALL \d+|failed|byte-identical|PASS$|\d+/\d+")
 
 ###############
 # functions
 ###############
-def options(argv: list[str]) -> tuple[int, str, list[str], bool]:
-    """(jobs, log dir, selected bed names, fast preset) from the command line."""
+def options(argv: list[str]) -> tuple[int, str, list[str], bool, bool]:
+    """(jobs, log dir, selected bed names, fast preset, asan preset) from the command line."""
     jobs = next((int(a.split("=", 1)[1]) for a in argv if a.startswith("--jobs=")), 4)
     log = next((a.split("=", 1)[1]) for a in argv if a.startswith("--log=")) if any(a.startswith("--log=") for a in argv) else os.path.join(ROOT, "tests", "beds_logs")
     fast = "--fast" in argv
-    return jobs, log, [a for a in argv if not a.startswith("--")], fast
+    asan = "--asan" in argv
+    return jobs, log, [a for a in argv if not a.startswith("--")], fast, asan
 
-def run_one(name: str, args: list[str], log: str) -> tuple[str, int, float]:
+def run_env(asan: bool) -> dict[str, str]:
+    """Child process environment (enables ASan with handle_sigbus=0 when asan is set)."""
+    env = dict(os.environ)
+    if asan:
+        env["GDYLD_SANITIZE"] = "asan"
+        opts = env.get("ASAN_OPTIONS", "")
+        if "handle_sigbus=" not in opts:
+            env["ASAN_OPTIONS"] = (opts + ":" if opts else "") + "handle_sigbus=0"
+    return env
+
+def run_one(name: str, args: list[str], log: str, env: dict[str, str]) -> tuple[str, int, float]:
     """(name, exit status, seconds) for one bed (plus its follow-on step), output in <log>/<name>.log."""
     t0 = time.time()
     with open(os.path.join(log, name + ".log"), "w") as out:
-        rc = subprocess.run([PY] + args, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run([PY] + args, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
         if rc == 0 and name in AFTER:
             out.flush()
-            rc = subprocess.run([PY] + AFTER[name], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT).returncode
+            rc = subprocess.run([PY] + AFTER[name], cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
     return name, rc, time.time() - t0
 
 def summary_line(name: str, log: str) -> str:
@@ -80,21 +93,23 @@ def summary_line(name: str, log: str) -> str:
     lines = [l.rstrip() for l in open(os.path.join(log, name + ".log"), errors="replace") if SUMMARY.search(l)]
     return lines[-1][:160] if lines else "(no summary line)"
 
-def run_all(beds: list, gpu: list, jobs: int, log: str) -> list[tuple[str, int, float]]:
+def run_all(beds: list, gpu: list, jobs: int, log: str, env: dict[str, str]) -> list[tuple[str, int, float]]:
     """Results of the CPU beds in a pool of `jobs` workers, then the GPU beds one at a time."""
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        done = list(pool.map(lambda b: run_one(b[0], b[1], log), beds))
-    return done + [run_one(n, a, log) for n, a in gpu]
+        done = list(pool.map(lambda b: run_one(b[0], b[1], log, env), beds))
+    return done + [run_one(n, a, log, env) for n, a in gpu]
 
 ###############
 # run
 ###############
-JOBS, LOG, PICK, FAST = options(sys.argv[1:])
+JOBS, LOG, PICK, FAST, ASAN = options(sys.argv[1:])
 os.makedirs(LOG, exist_ok=True)
-CPU_SEL = [b for b in BEDS if (not PICK and (not FAST or b[0] in FAST_BEDS)) or b[0] in PICK]
-GPU_SEL = [] if FAST and not PICK else [b for b in GPU_BEDS if not PICK or b[0] in PICK]
+ENV = run_env(ASAN)
+PRESET = FAST_BEDS if FAST else ASAN_BEDS if ASAN else None
+CPU_SEL = [b for b in BEDS if (not PICK and (PRESET is None or b[0] in PRESET)) or b[0] in PICK]
+GPU_SEL = [] if PRESET is not None and not PICK else [b for b in GPU_BEDS if not PICK or b[0] in PICK]
 T0 = time.time()
-RESULTS = run_all(CPU_SEL, GPU_SEL, JOBS, LOG)
+RESULTS = run_all(CPU_SEL, GPU_SEL, JOBS, LOG, ENV)
 for _n, _rc, _s in RESULTS: print("%-18s exit %d %5.0f s | %s" % (_n, _rc, _s, summary_line(_n, LOG)))
 BAD = [n for n, rc, _ in RESULTS if rc != 0]
 print("beds %d, wall %.0f s, sum %.0f s, %d jobs, nonzero exits: %s" % (len(RESULTS), time.time() - T0, sum(s for _, _, s in RESULTS), JOBS, BAD or "none"))

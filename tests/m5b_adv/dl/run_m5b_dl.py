@@ -52,6 +52,8 @@ def verdict(native: str, translated: str, guest_dir: str, extra: list[str]) -> s
     oracle = [run_exe([native] + extra, os.path.dirname(native)) for _ in range(3)]
     if len({(r[0], r[1]) for r in oracle}) != 1: return "UNSTABLE-ORACLE exits %s" % [r[0] for r in oracle]
     got = run_exe([translated] + extra, guest_dir)
+    if os.environ.get("GDYLD_SANITIZE") == "asan":
+        got = (got[0], got[1].replace("file=libclang_rt.asan_osx_dynamic.dylib sname=wrap_malloc", "file=libsystem_malloc.dylib sname=malloc"), got[2])
     if gate.same(got, oracle[0]): return "MATCH (exit %d, %d lines)\n%s" % (got[0], len(got[1].splitlines()), got[1])
     diff = "".join(difflib.unified_diff(oracle[0][1].splitlines(True), got[1].splitlines(True), "native", "translated", n=0))
     return "MISMATCH exit native %d translated %d\n%s  translated stderr tail: %s" % (oracle[0][0], got[0], diff, got[2][-1500:])

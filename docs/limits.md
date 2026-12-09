@@ -37,8 +37,8 @@ Instructions with no lifter case do not stop the build.
 - **ucontext and vfork.** `makecontext`, `swapcontext`, `getcontext`, `setcontext` and `vfork` stop with `FATAL: unsupported control transfer ...`. The C++ exception entry points stop the same way, but only when no guest C++ runtime provides them.
 - **Undeclared host functions.** Calling a host function that no SDK header declares and no Swift signature covers stops with `FATAL: call to a host import with no header prototype (no bridge)`.
 - **Guest images stay loaded.** `dlclose` of a guest image returns 0 and unloads nothing.
-- **Variadic functions without a bridge.** A variadic host function with no hand-written bridge, such as `CFStringCreateWithFormat`, stops with `FATAL: variadic import has no bridge: <name>` when called.
-- **Callback pointer identity.** When the host stores a guest callback (for example the comparator passed to `fts_open`) and the guest reads the pointer back, it gets the bridge's address, not its own function. Calls through it work; comparing it with the original function does not.
+- **Variadic functions without a bridge.** A variadic host function with no hand-written bridge stops with `FATAL: variadic import has no bridge: <name>` when called.
+- **Callback pointer identity.** When the host stores a guest callback in a host-owned struct (other than bridged ones such as `FTS`) and the guest reads the pointer back directly from memory, it gets the bridge's address, not its own function. Calls through it work; comparing it with the original function does not.
 
 ## The UI guard
 
