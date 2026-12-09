@@ -1,4 +1,4 @@
-<h1 align="center">Recask</h1>
+<h1 align="center"><img src="docs/icon.png" width="180" alt=""><br>Recask</h1>
 
 <p align="center"><em>The arm64 code never runs. Its x86-64 translation does.</em></p>
 
@@ -13,7 +13,7 @@ Hand an Intel Mac a program built only for arm64 and it answers `Bad CPU type in
 
 Recask is a static binary translator that turns that program into a native x86-64 executable.
 It lifts the program and its arm64 dylibs to C, compiles that C for x86-64, and links one executable that calls the Intel Mac's own system libraries.
-No emulator rides along: by the time the program starts, its arm64 code is gone.
+No emulator rides along: the arm64 bytes stay mapped as data and never execute.
 In the code and these docs, the translated program is the guest and the Intel Mac's native side is the host.
 
 <p align="center"><img alt="Hex's first-run screen, translated, on an Intel iMac" src="docs/demo/hex.png" width="700"></p>
@@ -28,8 +28,8 @@ In the code and these docs, the translated program is the guest and the Intel Ma
 - **The whole load graph** — the program and its arm64 dylibs, C++ runtime included, become one `translated` executable; dependencies with an x86-64 slice run natively.
 - **Typed calls into macOS** — C functions the SDK declares are bridged with their prototypes' types; `printf` and `objc_msgSend` have hand-written bridges.
 - **Objective-C, blocks, Swift and C++** — guest classes join the host runtime, guest blocks become host blocks, Swift imports use swiftc's signatures, C++ exceptions unwind.
-- **Loud stops** — what it cannot translate stops with a `FATAL:` line and exit status 70; the gaps that change output instead are in [docs/limits.md](docs/limits.md).
-- **Tested against native** — most of its 26 test beds compare translated arm64 builds with native x86-64 ones and fail on any mismatch; the Unicorn emulator checks single instructions.
+- **Loud stops** — what a translation cannot run stops with a `FATAL:` line and exit status 70; the gaps that change output instead are in [docs/limits.md](docs/limits.md).
+- **Tested against native** — 34 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; any mismatch fails.
 
 ## Install
 
@@ -253,7 +253,7 @@ Beds of your own go in `tools/beds_local.txt`, which git ignores.
 ## Debugging a translated program
 
 `translated` reads a few environment variables when it starts.
-`GDYLD_CRASH_TRACE=1` prints a host backtrace on a crash or a loud stop, `GDYLD_TRACE_IMPORTS=1` counts the calls to each host import, and `GDYLD_STOP_AT_IMPORT=name` stops the program before a named import runs.
+`GDYLD_CRASH_TRACE=1` prints a host backtrace on a crash and on most loud stops (the UI guard, Objective-C type-encoding and unbridged native-branch stops print only their `FATAL:` line), `GDYLD_TRACE_IMPORTS=1` counts the calls to each host import, and `GDYLD_STOP_AT_IMPORT=name` stops the program before a named import runs.
 [docs/environment.md](docs/environment.md) lists every variable the runtime and the translator read.
 
 ## Documentation
@@ -274,6 +274,7 @@ To add an instruction that a translation reports as unsupported, [docs/lifter.md
 
 A whisky moved into a new cask to finish keeps its spirit and takes on new wood.
 Recask moves a program to a new CPU: the same program, finished in new instructions.
+The icon is that pour.
 
 ## License
 
