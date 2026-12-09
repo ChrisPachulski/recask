@@ -329,6 +329,35 @@ def verify_scalar_fp_nan() -> list[tuple[str, str]]:
                  z3.If(z3.fpEQ(fa, fb), a | b if mn else a & b,
                  z3.If(z3.fpLT(fa, fb) if mn else z3.fpGT(fa, fb), a, b)))))))
         out.append(prove(name, lifter_m == spec_m))
+    # IEEE-754 binary16 s_maxnm16 / s_minnm16 (lift_scalar.py) vs ARM64 FPMaxNum / FPMinNum
+    ah, bh = z3.BitVec("mnh_a", 16), z3.BitVec("mnh_b", 16)
+    isn16 = lambda x: (x & 0x7fff) > 0x7c00
+    isq16 = lambda x: z3.And(isn16(x), (x & 0x0200) != 0)
+    iss16 = lambda x: z3.And(isn16(x), (x & 0x0200) == 0)
+    fah, fbh = z3.fpBVToFP(ah, z3.Float16()), z3.fpBVToFP(bh, z3.Float16())
+    for mn, name in ((0, "scalar_fmaxnm_f16"), (1, "scalar_fminnm_f16")):
+        lim = z3.BitVecVal(0x7c00 if mn else 0xfc00, 16)
+        a1 = z3.If(z3.And(isq16(ah), z3.Not(isq16(bh))), lim, ah)
+        b1 = z3.If(z3.And(isq16(bh), z3.Not(isq16(ah))), lim, bh)
+        fa1, fb1 = z3.fpBVToFP(a1, z3.Float16()), z3.fpBVToFP(b1, z3.Float16())
+        n2_hit = z3.Or(isn16(a1), isn16(b1))
+        n2_res = z3.If(iss16(a1), a1 | 0x0200, z3.If(iss16(b1), b1 | 0x0200, z3.If(isn16(a1), a1, b1)))
+        cmp_r = z3.If(z3.fpEQ(fa1, fb1), a1 | b1 if mn else a1 & b1,
+                      z3.If(z3.fpLT(fa1, fb1) if mn else z3.fpGT(fa1, fb1), a1, b1))
+        lifter_h = z3.If(n2_hit, n2_res, cmp_r)
+        spec_h = z3.If(iss16(ah), ah | 0x0200,
+                 z3.If(iss16(bh), bh | 0x0200,
+                 z3.If(z3.And(isq16(ah), isq16(bh)), ah,
+                 z3.If(isq16(ah), bh,
+                 z3.If(isq16(bh), ah,
+                 z3.If(z3.fpEQ(fah, fbh), ah | bh if mn else ah & bh,
+                 z3.If(z3.fpLT(fah, fbh) if mn else z3.fpGT(fah, fbh), ah, bh)))))))
+        out.append(prove(name, lifter_h == spec_h))
+    # Prove binary16 widening to binary32 preserves IEEE compare ordering and NaN (fcmp h)
+    f16_cmp = z3.And(z3.fpIsNaN(fah) == z3.fpIsNaN(z3.fpFPToFP(z3.RNE(), fah, z3.Float32())),
+                     z3.fpLT(fah, fbh) == z3.fpLT(z3.fpFPToFP(z3.RNE(), fah, z3.Float32()), z3.fpFPToFP(z3.RNE(), fbh, z3.Float32())),
+                     z3.fpEQ(fah, fbh) == z3.fpEQ(z3.fpFPToFP(z3.RNE(), fah, z3.Float32()), z3.fpFPToFP(z3.RNE(), fbh, z3.Float32())))
+    out.append(prove("scalar_fcmp_f16_exact", f16_cmp))
     return out
 
 ###############

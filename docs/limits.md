@@ -25,13 +25,12 @@ Instructions with no lifter case do not stop the build.
 - **No lifter case** — `FATAL: unsupported instruction at 0x...` when the instruction runs.
 - **SVE and SME** — an instruction with `z`, `p` or `za` registers, or an SVE-only operation, is lifted to a stop: `FATAL: SVE/SME instruction ... (this x86-64 host has no SVE/SME) at 0x...`. It does not count as unsupported, so it only matters if the program runs it.
 - **EL1 ID registers** — an `mrs` of `midr_el1`, `mpidr_el1`, `revidr_el1` or an `id_*_el1` register stops with `FATAL: EL1 system register read ...`.
-- **Half precision** — `fcmp`, `fcmpe`, `scvtf` and `ucvtf` on `h` registers have no lifter case, so they count as unsupported.
 - **`udf`** — traps with `SIGILL`, as it does on arm64.
 - **Data reached by control flow** — a word the disassembler cannot decode, if control flow reaches it, stops with `FATAL: unsupported instruction at 0x...`.
 
 ## Control transfers and host calls
 
-- **Only the load graph is translated.** `dlopen` of an arm64 file that is not part of the translation returns `NULL`, and `dlerror()` returns `gdyld: <path> is an arm64 image that is not part of this translation (only the load graph is translated)`. `dlopen` of an x86-64 library works natively.
+- **Only translated images can be `dlopen`'d.** By default only the static load graph is translated; pass `--scan-bundle` (or `tools/bundle_app.py`) to include arm64-only plugins and frameworks inside a `.app` bundle, or `--extra-dylib=<path>` for individual arm64 libraries opened lazily via `dlopen`. `dlopen` of an arm64 file that is not part of the translation returns `NULL`, and `dlerror()` returns `gdyld: <path> is an arm64 image that is not part of this translation (only the load graph is translated)`. `dlopen` of an x86-64 library works natively.
 - **No code made at run time.** A branch to an address outside the translated images, the import slots and the known bridges stops with `FATAL: indirect branch to an unmapped target`.
 - **Native code without a type.** A branch into host code that has no typed bridge stops with `FATAL: indirect branch to native code ... with no typed bridge`, naming the nearest host symbol. A call through a host code pointer whose type is unknown (a `dlsym` result with no known signature, or a `void (*)(void)`) stops with `FATAL: call through an untyped host code pointer ...`. A `dlsym` of a name the program spells out as a string gets that function's SDK declaration as its type and runs. A block without a signature (Rust's `block2` makes them) passed to an Objective-C method or a C function takes the block type the SDK header declares for that parameter; with none it stops with `FATAL: a guest block without a signature is passed to (no block type in its header)`, naming the selector, or `FATAL: a guest block without a signature reaches native code`. The function slots of a malloc zone (`malloc_default_zone()->malloc` and the rest) are bridged by their `malloc/malloc.h` types on the first call.
 - **ucontext and vfork.** `makecontext`, `swapcontext`, `getcontext`, `setcontext` and `vfork` stop with `FATAL: unsupported control transfer ...`. The C++ exception entry points stop the same way, but only when no guest C++ runtime provides them.
@@ -55,7 +54,7 @@ The library function documents this switch as a runner option for windowed and G
 
 ## The output directory
 
-- **It cannot move.** With `tools/translate.py`, `layout.hpp` records each `image<k>.bin` by its absolute path, and `translated` stops with `FATAL: cannot open guest image` if a file is gone.
+- **Portable output and `.app` bundles.** At startup `translated` looks for each `image<k>.bin` under `<exe_dir>/../Resources/recask/` (when packaged inside a `.app` bundle via `tools/bundle_app.py`), then next to `translated` (`<exe_dir>/`), and finally at its original build path; it stops with `FATAL: cannot open guest image` only if none of those exist. Moving `out/` or moving a packaged `.app` works without keeping the original build directory.
 - **Fixed addresses.** `translated` maps the guest images from `0x200000000`, the C++ runtime at `0x400000000` to `0x420000000`, and the import slots at `0x1F0000000`; if any of that address space is taken, it stops with `FATAL: guest region is not free at 0x...`.
 - **CPU extensions.** The lifted code is compiled with `-mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mf16c -maes -mpclmul`.
 - **Stacks.** The guest main thread gets an 8 MB stack, and `translated` is linked with a 512 MB main-thread stack.

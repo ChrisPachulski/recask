@@ -35,6 +35,7 @@ PUBLIC_BEDS = [
     ("swift_link", ["tests/swift_adv/run_link_checks.py"]),
     ("uiguard", ["tests/uiguard/run_uiguard.py"]),
     ("dl", ["tests/dl/run_dl.py"]),
+    ("bundle_portable", ["tests/dl/run_bundle_portable.py"]),
     ("m5b_cb", ["tests/m5b_adv/cb/run_m5b_cb.py"]),
     ("m5b_dl", ["tests/m5b_adv/dl/run_m5b_dl.py"]),
     ("fp16", ["tests/fp16/run_fp16_loud.py"]),
@@ -48,9 +49,9 @@ PUBLIC_BEDS = [
 ]
 FAST_BEDS = {"static", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
              "fuzz_lift", "formal_z3", "formal_send_cache", "mutate_lifter", "guestrt_layout",
-             "m3a2_cf", "m6c_flags", "fp16", "abi", "check_ab_exit"}   # fast inner loop (~1 min)
+             "m3a2_cf", "m6c_flags", "fp16", "abi", "check_ab_exit", "bundle_portable"}   # fast inner loop (~1 min)
 ASAN_BEDS = {"adv", "cxx", "cxx_adv", "objc", "objc_adv", "swift", "swift_adv", "m5b_cb", "m5b_dl",
-             "dl", "msglookup", "send_cache", "uiguard"}               # host-runtime beds compatible with AddressSanitizer
+             "dl", "bundle_portable", "msglookup", "send_cache", "uiguard"}               # host-runtime beds compatible with AddressSanitizer
 LOCAL_FILE = os.path.join(ROOT, "tools", "beds_local.txt")             # optional, one per line: cpu|gpu|after <name> <args ...>
 LOCAL = [l.split() for l in (open(LOCAL_FILE) if os.path.exists(LOCAL_FILE) else []) if l.strip() and not l.lstrip().startswith("#")]
 BEDS = PUBLIC_BEDS + [(r[1], r[2:]) for r in LOCAL if r[0] == "cpu"]

@@ -19,7 +19,7 @@ LIBSYSTEM, LIBUNWIND = "/usr/lib/libSystem.B.dylib", "/usr/lib/libunwind.1.dylib
 LC_SYMTAB, N_TYPE, N_SECT, N_STAB, N_EXT = 0x2, 0x0E, 0x0E, 0xE0, 0x01
 GUEST_BASE = 0x200000000
 IMAGE_ALIGN = 0x1000000
-MH_MAGIC_64, CPU_ARM64, MH_DYLIB, MH_WEAK_DEFINES = 0xFEEDFACF, 0x0100000C, 6, 0x8000
+MH_MAGIC_64, CPU_ARM64, MH_DYLIB, MH_BUNDLE, MH_WEAK_DEFINES = 0xFEEDFACF, 0x0100000C, 6, 8, 0x8000
 CPU_X86_64, FAT_MAGIC, FAT_MAGIC_64 = 0x01000007, 0xCAFEBABE, 0xCAFEBABF
 LC_SEGMENT_64, LC_ID_DYLIB, LC_RPATH, LC_MAIN, LC_ROUTINES_64 = 0x19, 0xD, 0x8000001C, 0x80000028, 0x1A
 LC_FUNCTION_STARTS, LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE = 0x26, 0x80000034, 0x80000033
@@ -287,16 +287,49 @@ def locate(name: str, images: list, chain: list[int]) -> str | None:
 def host_slice(path: str) -> bool:
     """True for a file with an x86_64 slice (universal or thin): a host image, bound and run natively, never translated."""
     with open(path, "rb") as f: head = f.read(4096)
+    if len(head) < 8: return False
     if struct.unpack_from("<II", head, 0) == (MH_MAGIC_64, CPU_X86_64): return True
     magic, n = struct.unpack_from(">II", head, 0)
     step = {FAT_MAGIC: 20, FAT_MAGIC_64: 32}.get(magic)
     return step is not None and any(struct.unpack_from(">I", head, 8 + step * i)[0] == CPU_X86_64 for i in range(min(n, 64)))
 
-def load_images(exe_path: str, host_names: frozenset = frozenset()) -> list[dict]:
-    """Main executable then guest dylibs in dyld's load order (each image's direct deps, then a depth-first walk); deps resolved to ('guest', i) / ('host', name) / ('missing', name). host_names are install names served by the host; a dependency found on disk with an x86_64 slice is a host image too (images[0]['host_files']: install name -> path)."""
-    images = [parse_image(exe_path)]
-    images[0]["host_files"] = {}
-    by_path, done, stack = {images[0]["path"]: 0}, set(), [(0, [0])]
+def is_arm64_only_dylib(path: str) -> bool:
+    """True for a thin arm64 MH_DYLIB or MH_BUNDLE file (suitable for bundle-wide plugin translation)."""
+    try:
+        with open(path, "rb") as f: head = f.read(32)
+    except OSError:
+        return False
+    if len(head) < 16: return False
+    magic, cpu, _sub, filetype = struct.unpack_from("<4I", head, 0)
+    return magic == MH_MAGIC_64 and cpu == CPU_ARM64 and filetype in (MH_DYLIB, MH_BUNDLE)
+
+def scan_bundle(exe_path: str) -> list[str]:
+    """Arm64-only dylibs and MH_BUNDLE plugins inside the enclosing .app/Contents/{Frameworks,PlugIns,XPCServices,MacOS}."""
+    real_exe = os.path.realpath(exe_path)
+    cur = os.path.dirname(real_exe)
+    contents = ""
+    while cur and cur != os.path.dirname(cur):
+        if os.path.basename(cur) == "Contents" and os.path.dirname(cur).endswith(".app"):
+            contents = cur; break
+        cur = os.path.dirname(cur)
+    if not contents: return []
+    seen, found = {real_exe}, []
+    for sub in ("Frameworks", "PlugIns", "XPCServices", "MacOS"):
+        root = os.path.join(contents, sub)
+        if not os.path.isdir(root): continue
+        for dirpath, _dirs, names in os.walk(root, followlinks=False):
+            for nm in sorted(names):
+                p = os.path.join(dirpath, nm)
+                if not os.path.isfile(p) or os.path.islink(p): continue
+                rp = os.path.realpath(p)
+                if rp in seen: continue
+                seen.add(rp)
+                if is_arm64_only_dylib(rp): found.append(rp)
+    return sorted(found)
+
+def _drain_deps(images: list[dict], by_path: dict[str, int], done: set[int], stack: list[tuple[int, list[int]]],
+                host_names: frozenset) -> None:
+    """Resolve and load every guest dependency reachable from stack into images."""
     while stack:
         i, chain = stack.pop()
         if i in done: continue
@@ -319,6 +352,20 @@ def load_images(exe_path: str, host_names: frozenset = frozenset()) -> list[dict
             resolved.append(("guest", by_path[f]))
         img["resolved"] = resolved
         stack += [(d[1], chain + [d[1]]) for d in reversed(resolved) if d[0] == "guest" and d[1] not in done]
+
+def load_images(exe_path: str, host_names: frozenset = frozenset(), extra_dylibs: list[str] | None = None) -> list[dict]:
+    """Main executable then guest dylibs in dyld's load order, plus optional extra_dylibs (dlopen plugins) and their deps."""
+    images = [parse_image(exe_path)]
+    images[0]["host_files"] = {}
+    by_path: dict[str, int] = {images[0]["path"]: 0}
+    done: set[int] = set()
+    _drain_deps(images, by_path, done, [(0, [0])], host_names)
+    for p in extra_dylibs or ():
+        fp = os.path.realpath(p)
+        if fp in by_path or host_slice(fp): continue
+        idx = len(images)
+        by_path[fp] = idx; images.append(parse_image(fp))
+        _drain_deps(images, by_path, done, [(idx, [0, idx])], host_names)
     base, rt_dir = GUEST_BASE, os.path.realpath(GUESTRT)
     for img in images:
         img["runtime"] = os.path.dirname(img["path"]) == rt_dir and img["id"] in RUNTIME_LOAD

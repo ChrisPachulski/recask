@@ -587,6 +587,7 @@ static void crash_trace(int s, siginfo_t* si, void* uc) {     /* GDYLD_CRASH_TRA
   _exit(71);
 }
 int main(int argc, char** argv, char** envp) {
+  gd_init_paths();
   size_t pg = (size_t)getpagesize();
   if (!GD_UI_GUARD) { fprintf(stderr, "gdyld: UI guard OFF (built with ui_guard=False): window, AppKit and GPU calls run\n"); fflush(stderr); }
   if (getenv("GDYLD_CRASH_TRACE")) {
@@ -604,7 +605,7 @@ int main(int argc, char** argv, char** envp) {
                                                                                                           handles: reserved, never read */
   for (int k = 0; k < NIMG; k++) {
     void* b = map_at(IMG[k].lo, (size_t)IMG[k].size, PROT_READ | PROT_WRITE);
-    FILE* f = fopen(IMG[k].file, "rb");
+    FILE* f = open_guest_image(IMG[k].file);
     if (!f) die_name("cannot open guest image", IMG[k].file);
     size_t got = fread(b, 1, (size_t)IMG[k].size, f); fclose(f);
     if (got != IMG[k].size) die_name("short guest image", IMG[k].file);

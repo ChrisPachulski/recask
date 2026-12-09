@@ -502,16 +502,22 @@ def lift_fp(ins: Any, m: str, ops: list, R: Any) -> str:
             return "c->V[%d]=c->V[%d];" % (idv, isrc)
     if m in ("scvtf", "ucvtf"):
         kd, idv, _ = R(0); ks, isrc, ws = R(1)
-        if "h" in (kd, ks): raise NotImplementedError("fp16 " + m)    # half precision: loud, never lifted as single
+        src = rd(ks, isrc, ws) if ks in ("x", "sp", "zr") else "c->V[%d].%s" % (isrc, {16: "u16[0]", 32: "u32[0]", 64: "u64[0]"}[ws])
+        if kd == "h":
+            fb = ops[2].imm if len(ops) == 3 else 0
+            return "c->V[%d].u64[0]=(uint64_t)s_i2h((uint64_t)(%s), %d, %d, %d); c->V[%d].u64[1]=0;" % (idv, src, ws, int(m == "ucvtf"), fb, idv)
+        if ks == "h": raise NotImplementedError("fp16 src " + m)
         fld = "f64[0]" if kd == "d" else "f32[0]"
-        src = rd(ks, isrc, ws) if ks in ("x", "sp", "zr") else "c->V[%d].%s" % (isrc, "u64[0]" if ks == "d" else "u32[0]")
         ct = ("int%d_t" % ws) if m == "scvtf" else ("uint%d_t" % ws)
         clr = " c->V[%d].u32[1]=0; c->V[%d].u64[1]=0;" % (idv, idv) if kd == "s" else " c->V[%d].u64[1]=0;" % idv
         fbits = " / %r" % float(2 ** ops[2].imm) if len(ops) == 3 else ""  # fixed-point: exact power-of-two scale after one rounding
         return "c->V[%d].%s = (%s)(%s)(%s)%s;" % (idv, fld, "double" if kd == "d" else "float", ct, src, fbits) + clr
     if m in ("fcmp", "fcmpe"):
         ka, ia, _ = R(0)
-        if ka == "h": raise NotImplementedError("fp16 " + m)            # half precision: loud, never lifted as single
+        if ka == "h":
+            a = "s_tf16(c->V[%d].u16[0])" % ia
+            b = "0.0" if ops[1].type == ARM64_OP_FP else "s_tf16(c->V[%d].u16[0])" % reg_parts(ins.reg_name(ops[1].reg))[1]
+            return ("{ double _x=%s,_y=%s; c->NF=(_x<_y); c->ZF=(_x==_y); c->CF=(_x>=_y||_x!=_x||_y!=_y); c->VF=(_x!=_x||_y!=_y); }" % (a, b))
         fld = "f64[0]" if ka == "d" else "f32[0]"
         b = "0.0" if ops[1].type == ARM64_OP_FP else "c->V[%d].%s" % (reg_parts(ins.reg_name(ops[1].reg))[1], fld)
         a = "c->V[%d].%s" % (ia, fld)

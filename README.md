@@ -29,7 +29,7 @@ In the code and these docs, the translated program is the guest and the Intel Ma
 - **Typed calls into macOS** — C functions the SDK declares are bridged with their prototypes' types; `printf` and `objc_msgSend` have hand-written bridges.
 - **Objective-C, blocks, Swift and C++** — guest classes join the host runtime, guest blocks become host blocks, Swift imports use swiftc's signatures, C++ exceptions unwind.
 - **Loud stops** — what a translation cannot run stops with a `FATAL:` line and exit status 70; the gaps that change output instead are in [docs/limits.md](docs/limits.md).
-- **Tested against native** — 34 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; any mismatch fails.
+- **Tested against native** — 35 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; any mismatch fails.
 
 ## Install
 
@@ -95,8 +95,8 @@ hello from arm64, 2 args
 Three things to know before your own program:
 
 - **The first translation in a checkout is slower.** It builds the Swift signature database `sbt/swift_sigs.json` from the Swift corpus with `swiftc`; later translations reuse it, and compiled chunks are cached in `sbt/build/objcache`.
-- **Keep `out` where it is.** `translated` reads the guest images `out/image0.bin`, `out/image1.bin` and so on from their absolute paths each time it starts.
-- **`--ui-guard-off` is the only option.** It switches off the UI guard described under [Limits](#limits), which an app with windows needs; any other `--` option is refused with the usage line.
+- **The output directory is portable.** `translated` locates `image0.bin`, `image1.bin`, ... next to itself (or under `../Resources/recask/` when packaged into a `.app` bundle via `tools/bundle_app.py`), falling back to the original build path.
+- **CLI options.** `tools/translate.py` accepts `--ui-guard-off` (allow window-server, AppKit and GPU calls), `--scan-bundle` (include arm64-only plugins/frameworks in the enclosing `.app` for lazy `dlopen`), and `--extra-dylib=<path>` (repeatable). To turn an arm64 `.app` into a portable, locally re-signed Intel `.app`, run `sbtenv/bin/python tools/bundle_app.py <Input.app> <Output.app> --ui-guard-off`.
 
 ## What it runs
 

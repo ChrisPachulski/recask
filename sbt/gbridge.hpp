@@ -27,6 +27,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach-o/fat.h>
+#include <mach-o/dyld.h>
 #include <libkern/OSByteOrder.h>
 #include <limits.h>
 #include <malloc/malloc.h>

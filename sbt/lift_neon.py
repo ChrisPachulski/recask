@@ -69,7 +69,13 @@ ELEM = {"add": ("{a}+{b}", "u"), "sub": ("{a}-{b}", "u"), "mul": ("(uint64_t){a}
         "srsra": ("{d}+n_srshl({sa},(uint64_t)-{N})", "u"), "ursra": ("{d}+n_urshl({a},(uint64_t)-{N})", "u"),
         **{"fcvt%s%s" % (r, u): ("n_cvt%s((double)n_frint{S}({fa},%d),{E})" % (u, k), "u")
            for r, k in (("a", 0), ("m", 1), ("p", 2), ("n", 4)) for u in "su"}}
-HALF_F32 = {"fmax", "fmin", "fmaxnm", "fminnm", "frinta", "frintm", "frintp", "frintz", "frintn", "frintx", "frinti"}
+HALF_F32 = {"fmax", "fmin", "fmaxnm", "fminnm", "frinta", "frintm", "frintp", "frintz", "frintn", "frintx", "frinti",
+            "fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt", "fcvtzs", "fcvtzu",
+            "fcvtas", "fcvtau", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtns", "fcvtnu"}
+HALF_EXACT = {"fadd": "s_fadd16({a},{b})", "fsub": "s_fsub16({a},{b})", "fmul": "s_fmul16({a},{b})",
+              "fdiv": "s_fdiv16({a},{b})", "fabd": "(s_fsub16({a},{b})&0x7fffu)",
+              "fmla": "s_fma16({d},{a},{b})", "fmls": "s_fma16({d},(uint16_t)({a}^0x8000u),{b})",
+              "fsqrt": "s_sqrt16({a})", "scvtf": "s_i2h({a},16,0,{N})", "ucvtf": "s_i2h({a},16,1,{N})"}   # exact binary16 via double / integer
 SCALAR = {"shl", "ushr", "sshr", "sli", "sri", "cmeq", "cmhi", "cmhs", "cmgt", "cmge", "fmax", "fmin", "frintn", "frintx", "frinti", "frecpe", "frsqrte",
           "frecps", "frsqrts", "sqdmulh", "sqrdmulh", "frintz", "srshr", "urshr", "srsra", "ursra"}  # scalar forms lift_scalar does not claim
 REG_ONLY = {"sqshl", "srshl", "urshl"}                                 # register-shift forms; the #imm forms differ
@@ -306,8 +312,8 @@ def lift_elem(ins: object, m: str, ops: list) -> str:
     tmpl, rk = ELEM[m]
     if m in REG_ONLY and b is None: raise NotImplementedError("neon:%s #imm" % m)
     e, n = (64, max(1, wbits(d) // 64)) if m in BITWISE else (d[2], d[3])
-    half = e == 16 and ("{f" in tmpl or rk == "f")                     # exact via f32: no rounding in these ops
-    if (half and m not in HALF_F32) or (not half and ("{f" in tmpl or rk == "f") and e not in (32, 64)):
+    half = e == 16 and ("{f" in tmpl or rk == "f")                     # exact via double/s_*16 or exact f32 ops
+    if (half and m not in HALF_F32 and m not in HALF_EXACT) or (not half and ("{f" in tmpl or rk == "f") and e not in (32, 64)):
         raise NotImplementedError("neon:fp16 " + m)
     body, ks = [], []
     for j in range(n):
@@ -317,9 +323,13 @@ def lift_elem(ins: object, m: str, ops: list) -> str:
              "fb": el("_b", e, bj, "f") if b else "0.0", "d": el("_d", e, j, "u"), "fd": el("_d", e, j, "f"),
              "E": e, "M": "0x%xULL" % ((1 << e) - 1), "N": imm, "S": e, "SB": "0x%xULL" % (1 << (e - 1)),
              "T": "float" if e == 32 else "double", "P": repr(float(2 ** imm))}
-        if half:
+        if half and m in HALF_EXACT:
+            body.append("_r.u16[%d]=%s;" % (j, HALF_EXACT[m].format(**k)))
+        elif half:
             k.update(fa="n_h2f(%s)" % k["a"], fb="n_h2f(%s)" % k["b"], fd="n_h2f(%s)" % k["d"], S=32, T="float")
-        body.append("_r.u16[%d]=n_f2h(%s);" % (j, tmpl.format(**k)) if half else "_r.%s%d[%d]=%s;" % (rk, e, j, tmpl.format(**k)))
+            body.append("_r.u16[%d]=n_f2h(%s);" % (j, tmpl.format(**k)) if rk == "f" else "_r.u16[%d]=%s;" % (j, tmpl.format(**k)))
+        else:
+            body.append("_r.%s%d[%d]=%s;" % (rk, e, j, tmpl.format(**k)))
         ks.append(k)
     if m in FAST and not half:                                         # IEEE vector op; the ARM NaN rules only when a lane is NaN
         vt, lanes = ("vf32", 4) if e == 32 else ("vf64", 2)
@@ -435,7 +445,10 @@ def lift_pairwise(ins: object, m: str, ops: list) -> str:
     """addp/faddp vector: element j = op(concat(a,b)[2j], concat(a,b)[2j+1])."""
     d, a, b = vinfo(ins, ops[0]), vinfo(ins, ops[1]), vinfo(ins, ops[2])
     e, n = d[2], d[3]
-    if m == "faddp" and e == 16: raise NotImplementedError("neon:faddp.16")   # half precision: a loud stop, like the other f16 arithmetic
+    if m == "faddp" and e == 16:
+        body = ["_r.u16[%d]=s_fadd16(_a.u16[%d],_a.u16[%d]);" % (j, 2 * j, 2 * j + 1) for j in range(n // 2)]
+        body += ["_r.u16[%d]=s_fadd16(_b.u16[%d],_b.u16[%d]);" % (n // 2 + j, 2 * j, 2 * j + 1) for j in range(n // 2)]
+        return "{ V128 _a=c->V[%d], _b=c->V[%d], _r={0}; %s %s c->V[%d]=_r; }" % (a[1], b[1], " ".join(body), CLEAR[wbits(d)], d[1])
     cat = [("a", k) for k in range(n)] + [("b", k) for k in range(n)]
     body = []
     for j in range(n):
@@ -457,7 +470,7 @@ def lift_reduce(ins: object, m: str, ops: list) -> str:
         while len(xs) > 1: xs = ["n_%s%d(%s,%s)" % (FREDUCE[m], e, xs[k], xs[k + 1]) for k in range(0, len(xs), 2)]
         return finish([("a", a[1])], "{0}", ["_r.f%d[0]=%s;" % (e, xs[0])], ed, d[1])
     if m == "faddp":
-        if e == 16: raise NotImplementedError("neon:faddp.16")         # half precision: a loud stop, like the other f16 arithmetic
+        if e == 16: return "{ V128 _a=c->V[%d], _r={0}; _r.u16[0]=s_fadd16(_a.u16[0],_a.u16[1]); c->V[%d]=_r; }" % (a[1], d[1])
         body = ["_r.f%d[0]=n_fadd%d(_a.f%d[0],_a.f%d[1]);" % (e, e, e, e)]
     else:
         signed = m in ("saddlv", "smaxv", "sminv")

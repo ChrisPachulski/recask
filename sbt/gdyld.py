@@ -17,7 +17,8 @@ from gdyld_load import (GUESTRT as GUESTRT, LIBOBJC, LIBUNWIND, MASK64, code_sec
                         eh_resume_points as eh_resume_points, export_trie as export_trie,
                         fixups as fixups, function_bounds as function_bounds, init_order,
                         initializers, link as link, load_images as load_images,
-                        local_text_symbols, objc_info, parse_image as parse_image, section,
+                        local_text_symbols, objc_info, parse_image as parse_image,
+                        scan_bundle as scan_bundle, section,
                         section_symbols, stub_gots, tlv_info, vm_bytes as vm_bytes)
 from gdyld_hdr import (BASE_HEADERS as BASE_HEADERS, BUILD_JOBS, CLANG, CLANGXX, EXTRA_DECLS,
                        HOST_LANG as HOST_LANG, NOESCAPE as NOESCAPE,
@@ -1030,12 +1031,13 @@ def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flag
     r = run_timed(lk)                                                 # host_link_cmds.json: tools/relink_host.py redoes these two steps
     return (r.stderr[-3000:] if r.returncode else ""), stats + [("link", r.secs, r.rss)]
 
-def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = None, ui_guard: bool = True) -> dict:
-    """Load, link, lift and build one guest program. Returns {'exe', 'report', 'error', 'unsupported', 'classes'}. host_extra: install name -> (header, x86-64 dylib) for host libraries outside the SDK. ui_guard False (an explicit runner option for windowed/GPU tests only): window-server / AppKit / GPU imports and sends get their ordinary bridges. Raises LookupError when the guest needs something the host cannot provide faithfully (reported by the bridge templates or the host linker)."""
+def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = None, ui_guard: bool = True,
+              extra_dylibs: list[str] | None = None) -> dict:
+    """Load, link, lift and build one guest program (plus optional dlopen extra_dylibs) into a native x86-64 executable."""
     host_extra = host_extra or {}
     os.makedirs(out_dir, exist_ok=True)
     t0 = time.time()
-    images = load_images(exe_path, frozenset(host_extra))
+    images = load_images(exe_path, frozenset(host_extra), extra_dylibs)
     if images[0]["main_off"] is None: raise ValueError("%s has no LC_MAIN" % exe_path)
     host_files = images[0]["host_files"]
     v8 = v8_libs(host_files)
@@ -1085,8 +1087,9 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     sw_flags, sw_report = gswift.prepare(images, names, out_dir, sdk, declared | {n[1:] for n in SPECIAL}, weak)   # swift_gen.hpp
     link_flags += sw_flags; report += sw_report
     order = init_order(images)
-    inits = [a for i in order for a in initializers(images[i], flats[i])]
-    init_img = [i for i in order for _a in initializers(images[i], flats[i])]
+    all_init_imgs = order + [i for i in range(len(images)) if i not in set(order)]
+    inits = [a for i in all_init_imgs for a in initializers(images[i], flats[i])]
+    init_img = [i for i in all_init_imgs for _a in initializers(images[i], flats[i])]
     oc = objc_info(images)
     tlvs = [t for t in (tlv_info(img) for img in images) if t]
     units, unsupported, ninsn, nres, plans = [], [], 0, 0, []

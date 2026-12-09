@@ -40,7 +40,7 @@ CRC.update({"crc32c" + s: (0x82F63B78, n) for s, n in (("b", 1), ("h", 2), ("w",
 MNEMONICS: set = ({"brk", "ccmp", "ccmn", "ngc", "ngcs", "smnegl", "umnegl", "fmov", "fcsel", "fccmp", "fccmpe", "mrs", "msr"}
                   | FP_UNARY | FP_BINARY | set(FP_FMA) | set(FP_TOINT) | LSE_CLAIM | set(CRC)
                   | {"casp" + o for o in ORDERS} | {b + s for b in ("ldar", "ldapr", "stlr", "ldapur", "stlur") for s in SIZES} | EXCL)
-SIGN = {32: "0x80000000u", 64: "0x8000000000000000ULL"}
+SIGN = {16: "0x8000u", 32: "0x80000000u", 64: "0x8000000000000000ULL"}
 C_HELPERS = r"""
 static __thread uint64_t s_xa __attribute__((unused)) = ~0ULL;   /* exclusive monitor: address and value of the last exclusive load */
 static __thread unsigned __int128 s_xv __attribute__((unused));
@@ -96,11 +96,12 @@ static inline uint64_t s_f2i(double v,int md,int bits,int uns){
   if(v!=v)return 0;
   double r=md==0?round(v):md==1?floor(v):md==2?ceil(v):md==3?trunc(v):rint(v);
   if(uns){ if(r<=0)return 0;
-    if(r>=(bits==64?18446744073709551616.0:4294967296.0))return bits==64?~0ULL:0xffffffffULL;
+    double ulim=bits==64?18446744073709551616.0:bits==32?4294967296.0:65536.0;
+    if(r>=ulim)return bits==64?~0ULL:bits==32?0xffffffffULL:0xffffULL;
     return (uint64_t)r; }
-  double lim=bits==64?9223372036854775808.0:2147483648.0;
-  if(r>=lim)return bits==64?0x7fffffffffffffffULL:0x7fffffffULL;
-  if(r<-lim)return bits==64?0x8000000000000000ULL:0xffffffff80000000ULL;
+  double lim=bits==64?9223372036854775808.0:bits==32?2147483648.0:32768.0;
+  if(r>=lim)return bits==64?0x7fffffffffffffffULL:bits==32?0x7fffffffULL:0x7fffULL;
+  if(r<-lim)return bits==64?0x8000000000000000ULL:bits==32?0xffffffff80000000ULL:0xffffffffffff8000ULL;
   return (uint64_t)(int64_t)r;}
 static inline uint32_t s_crc(uint32_t acc,uint64_t v,int bytes,uint32_t poly){
   acc^=(uint32_t)v; v>>=32; for(int i=0;i<8*bytes;i++){ acc=(acc>>1)^(poly&(0u-(acc&1))); if(i==31) acc^=(uint32_t)v; } return acc;}
@@ -109,6 +110,47 @@ static inline uint16_t s_f64to16(uint64_t u){uint64_t m=u&0xfffffffffffffULL; ui
   int e=ex-1008, sh=e>=1?42:43-e; if(sh>63) return (uint16_t)s; if(e<1) e=0;
   uint64_t r=m>>sh, rem=m&((1ULL<<sh)-1), hf=1ULL<<(sh-1); if(rem>hf||(rem==hf&&(r&1))) r++;
   uint64_t h=(e?(uint64_t)(e-1)<<10:0)+r; return (uint16_t)(s|(h>=0x7c00?0x7c00:h));}
+static inline int s_isnan16(uint16_t x){return (x&0x7fffu)>0x7c00u;}
+static inline int s_issnan16(uint16_t x){return s_isnan16(x)&&!(x&0x0200u);}
+static inline int s_isqnan16(uint16_t x){return s_isnan16(x)&&(x&0x0200u);}
+static inline int s_nan2_16(uint16_t a,uint16_t b,uint16_t*r){
+  if(s_issnan16(a)){*r=a|0x0200u;return 1;} if(s_issnan16(b)){*r=b|0x0200u;return 1;}
+  if(s_isnan16(a)){*r=a;return 1;} if(s_isnan16(b)){*r=b;return 1;} return 0;}
+static inline double s_tf16(uint16_t h){uint32_t s=(uint32_t)(h&0x8000u)<<16, e=(h>>10)&0x1fu, m=h&0x3ffu;
+  if(e==0x1fu) return (double)s_tf32(s|0x7f800000u|(m<<13)); if(e) return (double)s_tf32(s|((e+112)<<23)|(m<<13));
+  double f=ldexp((double)m,-24); return s?-f:f;}
+static inline uint16_t s_d2h(double x){uint64_t u=s_fu64(x); if((u&0x7fffffffffffffffULL)>0x7ff0000000000000ULL) return 0x7e00u; return s_f64to16(u);}
+static inline uint16_t s_fadd16(uint16_t a,uint16_t b){uint16_t r; if(s_nan2_16(a,b,&r)) return r; return s_d2h(s_tf16(a)+s_tf16(b));}
+static inline uint16_t s_fsub16(uint16_t a,uint16_t b){uint16_t r; if(s_nan2_16(a,b,&r)) return r; return s_d2h(s_tf16(a)-s_tf16(b));}
+static inline uint16_t s_fmul16(uint16_t a,uint16_t b){uint16_t r; if(s_nan2_16(a,b,&r)) return r; return s_d2h(s_tf16(a)*s_tf16(b));}
+static inline uint16_t s_fdiv16(uint16_t a,uint16_t b){uint16_t r; if(s_nan2_16(a,b,&r)) return r; return s_d2h(s_tf16(a)/s_tf16(b));}
+static inline uint16_t s_fma16(uint16_t a,uint16_t n,uint16_t m){
+  uint16_t an=n&0x7fffu, am=m&0x7fffu; int iz=(an==0x7c00u&&am==0)||(an==0&&am==0x7c00u);
+  if(iz&&s_isqnan16(a)) return 0x7e00u;
+  if(s_issnan16(a)) return a|0x0200u; if(s_issnan16(n)) return n|0x0200u; if(s_issnan16(m)) return m|0x0200u;
+  if(s_isnan16(a)) return a; if(s_isnan16(n)) return n; if(s_isnan16(m)) return m;
+  return s_d2h(fma(s_tf16(n),s_tf16(m),s_tf16(a)));}
+static inline uint16_t s_sqrt16(uint16_t a){if(s_isnan16(a)) return a|0x0200u; if((a&0x8000u)&&(a&0x7fffu)) return 0x7e00u; return s_d2h(sqrt(s_tf16(a)));}
+static inline uint16_t s_maxnm16(uint16_t a,uint16_t b,int mn){
+  uint16_t lim=mn?0x7c00u:0xfc00u, r;
+  if(s_isqnan16(a)&&!s_isqnan16(b)) a=lim; else if(s_isqnan16(b)&&!s_isqnan16(a)) b=lim;
+  if(s_nan2_16(a,b,&r)) return r;
+  double x=s_tf16(a), y=s_tf16(b); if(x==y) return mn?(a|b):(a&b); return mn?(x<y?a:b):(x>y?a:b);}
+static inline uint16_t s_frint16(uint16_t a,int md){
+  if(s_isnan16(a)) return a|0x0200u;
+  double x=s_tf16(a); return s_d2h(md==0?round(x):md==1?floor(x):md==2?ceil(x):md==3?trunc(x):rint(x));}
+static inline uint16_t s_i2h(uint64_t raw,int bits,int uns,int fbits){
+  uint64_t mask=bits==64?~0ULL:((1ULL<<bits)-1); raw&=mask; uint16_t sg=0; uint64_t mag=raw;
+  if(!uns&&((raw>>(bits-1))&1)){ sg=0x8000u; mag=((uint64_t)0-raw)&mask; }
+  if(!mag) return 0;
+  int msb=63-__builtin_clzll(mag), exp=msb-fbits;
+  if(exp>15) return (uint16_t)(sg|0x7c00u); if(exp<-25) return sg;
+  int e=exp>=-14?exp+15:0, sh=exp>=-14?msb-10:fbits-24;
+  uint64_t r;
+  if(sh<=0) r=mag<<(-sh);
+  else { r=mag>>sh; uint64_t rem=mag&((1ULL<<sh)-1), hf=1ULL<<(sh-1); if(rem>hf||(rem==hf&&(r&1))) r++; }
+  uint32_t h=(e?((uint32_t)(e-1)<<10):0u)+(uint32_t)r;
+  return (uint16_t)(sg|(h>=0x7c00u?0x7c00u:h));}
 static inline __attribute__((target("rdrnd"))) int s_rdrand(uint64_t*v){unsigned long long x=0;
   for(int i=0;i<16;i++) if(__builtin_ia32_rdrand64_step(&x)){*v=x; return 1;} *v=0; return 0;}
 uint64_t mach_absolute_time(void);
@@ -119,14 +161,14 @@ static inline uint64_t s_cntpct(void){return (uint64_t)((unsigned __int128)mach_
 # register access
 ###############
 def vreg(ins: Any, o: Any) -> tuple[str, int, int]:
-    """(kind, idx, width) of a scalar FP register operand; only s and d are lifted."""
+    """(kind, idx, width) of a scalar FP register operand (h, s, or d)."""
     k, i, w = reg_parts(ins.reg_name(o.reg))
-    if k not in ("s", "d"): raise NotImplementedError("scalar fp reg " + ins.reg_name(o.reg))
+    if k not in ("h", "s", "d"): raise NotImplementedError("scalar fp reg " + ins.reg_name(o.reg))
     return k, i, w
 
 def vget(idx: int, w: int) -> str:
     """C read of the low w bits of V[idx]."""
-    return "c->V[%d].%s" % (idx, "u32[0]" if w == 32 else "u64[0]")
+    return "c->V[%d].%s" % (idx, {16: "u16[0]", 32: "u32[0]", 64: "u64[0]"}[w])
 
 def vput(idx: int, w: int, val: str) -> str:
     """C statement writing a scalar FP result and zeroing the rest of the 128-bit register."""
@@ -278,7 +320,7 @@ def lift_fmov(ins: Any, ops: list) -> str:
         src = "c->V[%d].u16[0]" % si if sk == "h" else "(uint16_t)%s" % rd(sk, si, sw)
         return vput(di, 16, src) if dk == "h" else wr(dk, di, dw, "(uint64_t)" + src)
     if sw != dw: raise NotImplementedError("fmov width %d<-%d" % (dw, sw))
-    if dk in ("s", "d") and sk in ("s", "d"): return vput(di, dw, vget(si, sw))
+    if dk in ("h", "s", "d") and sk in ("h", "s", "d"): return vput(di, dw, vget(si, sw))
     if dk in ("s", "d") and sk in ("x", "zr"): return vput(di, dw, rd(sk, si, sw))
     if dk in ("x", "zr") and sk in ("s", "d"): return wr(dk, di, dw, vget(si, sw))
     raise NotImplementedError("fmov %s<-%s" % (dk, sk))
@@ -298,7 +340,7 @@ def lift_fp_toint(ins: Any, m: str, ops: list) -> str:
     md, uns = FP_TOINT[m]
     scale = " * %r" % float(2 ** ops[2].imm) if len(ops) == 3 else ""  # exact power-of-two multiply
     val = "s_f2i((double)s_tf%d(%s)%s, %d, %d, %d)" % (sw, vget(si, sw), scale, md, dw, uns)
-    if dk in ("s", "d"): return vput(di, dw, val)
+    if dk in ("h", "s", "d"): return vput(di, dw, val)
     if dk not in ("x", "zr"): raise NotImplementedError(m + " to " + dk)
     return wr(dk, di, dw, val)
 

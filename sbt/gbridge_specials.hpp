@@ -183,11 +183,17 @@ static void sp_sprintf_chk(CPU* c, int) { RET(sprintf_chk((char*)c->X[0], (size_
 static void sp_vsprintf_chk(CPU* c, int) { RET(sprintf_chk((char*)c->X[0], (size_t)c->X[2], S(c->X[3]), VA(c->X[4]))); }
 static void sp_snprintf_chk(CPU* c, int) { RET(snprintf_chk((char*)c->X[0], (size_t)c->X[1], (size_t)c->X[3], S(c->X[4]), VA(c->SP))); }
 static void sp_vsnprintf_chk(CPU* c, int) { RET(snprintf_chk((char*)c->X[0], (size_t)c->X[1], (size_t)c->X[3], S(c->X[4]), VA(c->X[5]))); }
-static void sp_NSGetExecutablePath(CPU* c, int) {            /* the guest executable's path, not the translator's */
+static char gd_exe_path[PATH_MAX];                            /* realpath of the running translated executable */
+static char gd_exe_dir[PATH_MAX];                             /* directory of gd_exe_path */
+static char gd_apple_exe[PATH_MAX + 32];                      /* executable_path=... entry when packaged in a .app */
+static bool gd_bundle_mode;                                   /* true when <exe_dir>/../Resources/recask/image0.bin exists */
+static void gd_init_paths();                                  /* called at start of main() before guest images load */
+static void sp_NSGetExecutablePath(CPU* c, int) {            /* the guest executable's path, or the live .app path when packaged */
+  const char* ep = gd_bundle_mode && gd_exe_path[0] ? gd_exe_path : IMG[0].path;
   uint32_t* size = (uint32_t*)(uintptr_t)c->X[1];
-  size_t n = strlen(IMG[0].path) + 1;
+  size_t n = strlen(ep) + 1;
   if (n > *size) { *size = (uint32_t)n; RET(-1); return; }
-  memcpy((void*)(uintptr_t)c->X[0], IMG[0].path, n); RET(0);
+  memcpy((void*)(uintptr_t)c->X[0], ep, n); RET(0);
 }
 static void sp_asprintf(CPU* c, int) { RET(gvasprintf((char**)c->X[0], S(c->X[1]), VA(c->SP))); }
 static void sp_vasprintf(CPU* c, int) { RET(gvasprintf((char**)c->X[0], S(c->X[1]), VA(c->X[2]))); }
@@ -288,16 +294,63 @@ static void dir_of(const char* p, char* out) {                /* out: PATH_MAX b
   char* s = strrchr(out, '/');
   if (s) *s = 0; else strlcpy(out, ".", PATH_MAX);
 }
+static void gd_init_paths() {
+  uint32_t sz = (uint32_t)PATH_MAX;
+  char raw[PATH_MAX];
+  if (_NSGetExecutablePath(raw, &sz) == 0 && realpath(raw, gd_exe_path)) {
+    dir_of(gd_exe_path, gd_exe_dir);
+    char probe[PATH_MAX];
+    snprintf(probe, sizeof probe, "%s/../Resources/recask/image0.bin", gd_exe_dir);
+    gd_bundle_mode = access(probe, R_OK) == 0;
+    if (gd_bundle_mode) {
+      snprintf(gd_apple_exe, sizeof gd_apple_exe, "executable_path=%s", gd_exe_path);
+      g_apple[0] = gd_apple_exe;
+    }
+  }
+}
+static FILE* open_guest_image(const char* orig) {             /* portable lookup: .app Resources/recask -> exe dir -> build path */
+  const char* base = strrchr(orig, '/');
+  base = base ? base + 1 : orig;
+  char cand[PATH_MAX];
+  if (gd_exe_dir[0]) {
+    if (gd_bundle_mode) {
+      snprintf(cand, sizeof cand, "%s/../Resources/recask/%s", gd_exe_dir, base);
+      if (FILE* f = fopen(cand, "rb")) return f;
+    }
+    snprintf(cand, sizeof cand, "%s/%s", gd_exe_dir, base);
+    if (FILE* f = fopen(cand, "rb")) return f;
+  }
+  return fopen(orig, "rb");
+}
+static bool bundle_remap(const char* orig, char* out) {       /* remap .../Orig.app/Contents/X -> .../Live.app/Contents/X */
+  if (!gd_bundle_mode) return false;
+  const char* live_c = strstr(gd_exe_path, "/Contents/");
+  const char* orig_c = strstr(orig, "/Contents/");
+  if (!live_c || !orig_c) return false;
+  snprintf(out, PATH_MAX, "%.*s%s", (int)(live_c - gd_exe_path), gd_exe_path, orig_c);
+  return true;
+}
 static void dl_expand(const char* p, int img, char* out) {    /* @loader_path of guest image img, @executable_path of the guest */
-  char d[PATH_MAX];
-  if (!strncmp(p, "@loader_path", 12)) { dir_of(IMG[img].path, d); snprintf(out, PATH_MAX, "%s%s", d, p + 12); }
-  else if (!strncmp(p, "@executable_path", 16)) { dir_of(IMG[0].path, d); snprintf(out, PATH_MAX, "%s%s", d, p + 16); }
-  else strlcpy(out, p, PATH_MAX);
+  char d[PATH_MAX], tmp[PATH_MAX];
+  if (!strncmp(p, "@loader_path", 12)) {
+    const char* base = (gd_bundle_mode && img == 0) ? gd_exe_path : bundle_remap(IMG[img].path, tmp) ? tmp : IMG[img].path;
+    dir_of(base, d); snprintf(out, PATH_MAX, "%s%s", d, p + 12);
+  } else if (!strncmp(p, "@executable_path", 16)) {
+    dir_of(gd_bundle_mode && gd_exe_path[0] ? gd_exe_path : IMG[0].path, d); snprintf(out, PATH_MAX, "%s%s", d, p + 16);
+  } else strlcpy(out, p, PATH_MAX);
 }
 static int dl_try(const char* cand, char* first) {            /* guest image at this path, else -1; first: the first file that exists */
   char r[PATH_MAX];
   if (!realpath(cand, r)) return -1;
   for (int k = 0; k < NIMG; k++) if (!strcmp(r, IMG[k].path)) return k;
+  if (gd_bundle_mode) {
+    const char* rc = strstr(r, "/Contents/");
+    if (rc)
+      for (int k = 0; k < NIMG; k++) {
+        const char* ic = strstr(IMG[k].path, "/Contents/");
+        if (ic && !strcmp(rc, ic)) return k;
+      }
+  }
   if (!first[0]) strlcpy(first, r, PATH_MAX);
   return -1;
 }
