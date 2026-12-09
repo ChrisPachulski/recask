@@ -138,7 +138,7 @@ extern "C" void dispatch(CPU* c, uint64_t a) {
     fprintf(stderr, "FATAL: indirect branch to native code 0x%llx with no typed bridge (nearest host symbol %s+0x%llx in %s)\n",
             (unsigned long long)a, ok ? di.dli_sname : "?", ok ? (unsigned long long)(a - (uint64_t)(uintptr_t)di.dli_saddr) : 0ULL,
             ok && di.dli_fname ? di.dli_fname : "?");
-    fflush(stderr); if (gd_die_hook) gd_die_hook(); _exit(70);
+    fflush(stderr); stop70();
   }
   die("indirect branch to an unmapped target", a);
 }

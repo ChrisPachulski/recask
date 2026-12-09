@@ -60,7 +60,7 @@ static const VMeth* vmeth(Class cls, SEL sel) {
   return nullptr;
 }
 static void var_send(CPU* c, void* fn, const Sig* s, const VMeth* v, const char* name, Class cls, SEL sel) {
-  if (s->bad) { fprintf(stderr, "FATAL: %s: type encoding %s: %s\n", name, s->enc, s->bad); fflush(stderr); if (gd_die_hook) gd_die_hook(); _exit(70); }
+  if (s->bad) { fprintf(stderr, "FATAL: %s: type encoding %s: %s\n", name, s->enc, s->bad); fflush(stderr); stop70(); }
   if (v->kind == VK_UNK) die_name("variadic host method whose argument types are unknown (no format or nil terminator)", name);
   Rd r{c, 0, 0, c->SP, -1};
   alignas(16) unsigned char store[GSIG_MAX][32];
@@ -133,7 +133,7 @@ static void fwd_send(CPU* c, id self, SEL sel) {
     nil_ret(c); return;
   }
   Sig* s = ms_sig(ms);
-  if (s->bad || s->n < 2) { fprintf(stderr, "FATAL: forwarded %s: type encoding %s: %s\n", sel_getName(sel), s->enc, s->bad ? s->bad : "no receiver"); fflush(stderr); if (gd_die_hook) gd_die_hook(); _exit(70); }
+  if (s->bad || s->n < 2) { fprintf(stderr, "FATAL: forwarded %s: type encoding %s: %s\n", sel_getName(sel), s->enc, s->bad ? s->bad : "no receiver"); fflush(stderr); stop70(); }
   if (!class_respondsToSelector(rc, sel_registerName("forwardInvocation:"))) { nil_ret(c); return; }   /* the runtime drops it */
   id inv = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSInvocation"), sel_registerName("invocationWithMethodSignature:"), ms);
   ((void (*)(id, SEL, id))objc_msgSend)(inv, sel_registerName("setTarget:"), self);

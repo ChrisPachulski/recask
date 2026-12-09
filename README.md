@@ -253,7 +253,7 @@ Beds of your own go in `tools/beds_local.txt`, which git ignores.
 ## Debugging a translated program
 
 `translated` reads a few environment variables when it starts.
-`GDYLD_CRASH_TRACE=1` prints a host backtrace on a crash and on most loud stops (the UI guard, Objective-C type-encoding and unbridged native-branch stops print only their `FATAL:` line), `GDYLD_TRACE_IMPORTS=1` counts the calls to each host import, and `GDYLD_STOP_AT_IMPORT=name` stops the program before a named import runs.
+`GDYLD_CRASH_TRACE=1` prints a host backtrace on a crash or a loud stop, `GDYLD_TRACE_IMPORTS=1` counts the calls to each host import, and `GDYLD_STOP_AT_IMPORT=name` stops the program before a named import runs.
 [docs/environment.md](docs/environment.md) lists every variable the runtime and the translator read.
 
 ## Documentation

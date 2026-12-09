@@ -51,7 +51,7 @@ static const char* ui_class(id self) {                        /* the blocked anc
   bool cls = object_isClass(self);
   fprintf(stderr, "FATAL: blocked window-server / AppKit-UI / GPU entry point (headless translation): %s on %s %s (%s)\n", what,
           cls ? "class" : "an instance of", class_getName(cls ? (Class)self : object_getClass(self)), blocked);
-  fflush(stderr); if (gd_die_hook) gd_die_hook(); _exit(70);
+  fflush(stderr); stop70();
 }
 static void ui_check(uint64_t x0, const char* what) {         /* gdyld UI_RECV imports: the receiver/class in x0 */
   if (const char* n = x0 ? ui_class((id)(uintptr_t)x0) : nullptr) ui_stop((id)(uintptr_t)x0, n, what);
@@ -400,7 +400,7 @@ static void clo_handler(ffi_cif*, void* ret, void** args, void* ud) {
 static void clo_bad(ffi_cif*, void*, void**, void* ud) {      /* host -> guest method with no AAPCS64 mapping */
   const Clo* k = (const Clo*)ud;
   fprintf(stderr, "FATAL: native code called a guest method or block whose type encoding %s has no AAPCS64 mapping: %s\n", k->s->enc, k->s->bad);
-  fflush(stderr); if (gd_die_hook) gd_die_hook(); _exit(70);
+  fflush(stderr); stop70();
 }
 static void* clo_get(Sig* s, uint64_t g) {                    /* one libffi closure per (guest code, signature) */
   static ffi_cif vcif; static bool vready;
@@ -450,7 +450,7 @@ static void blk_arg(const GT& t, const void* d, Class cls, SEL sel, int i, const
 
 /* ---- guest -> host: one typed call through libffi (cls, sel: the method, when known) ---- */
 static void host_call(CPU* c, void* fn, const Sig* s, const char* what, Class cls = Nil, SEL sel = nullptr) {
-  if (s->bad) { fprintf(stderr, "FATAL: %s: type encoding %s: %s\n", what, s->enc, s->bad); fflush(stderr); if (gd_die_hook) gd_die_hook(); _exit(70); }
+  if (s->bad) { fprintf(stderr, "FATAL: %s: type encoding %s: %s\n", what, s->enc, s->bad); fflush(stderr); stop70(); }
   Rd r{c, 0, 0, c->SP, -1};
   alignas(16) unsigned char store[GSIG_MAX][32];
   void* av[GSIG_MAX];
