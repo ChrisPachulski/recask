@@ -6,6 +6,7 @@ Builds the flat guest image with fixups applied. Library; proven by tests/adv/ru
 ###############
 from __future__ import annotations
 import struct
+from typing import Any, Callable, Iterator
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 
 LC_SEGMENT_64 = 0x19
@@ -94,14 +95,15 @@ def load_macho(path: str) -> dict:
         if d == 0: break
         a += d; fs.append(a)
     taddr, tsize, toff = sects[("__TEXT", "__text")]
-    fixups, imports = chained_fixups(data, segs, *cmds[LC_DYLD_CHAINED_FIXUPS], base)
+    cf_off, cf_size = cmds[LC_DYLD_CHAINED_FIXUPS]
+    fixups, imports = chained_fixups(data, segs, cf_off, cf_size, base)
     return {"data": data, "segs": segs, "segnames": segnames, "sects": sects, "base": base,
             "text": (taddr, data[toff:toff + tsize]), "fstarts": fs, "fixups": fixups, "imports": imports}
 
 ###############
 # image + stubs
 ###############
-def build_image(m: dict, guest_base: int | None, import_addr: object) -> bytes:
+def build_image(m: dict, guest_base: int | None, import_addr: Callable[[int], int]) -> bytes:
     """Flat image (segments at vmaddr-base); with guest_base, rebases/binds are applied, else raw bytes."""
     base = m["base"]
     img = bytearray(max(v + vs for v, vs, _, _ in m["segs"]) - base)
@@ -113,19 +115,7 @@ def build_image(m: dict, guest_base: int | None, import_addr: object) -> bytes:
         struct.pack_into("<Q", img, vmaddr - base, ptr)
     return bytes(img)
 
-def stub_imports(m: dict) -> dict:
-    """__stubs entry vmaddr -> import ordinal, by decoding each stub's GOT load and resolving the GOT bind."""
-    saddr, ssize, soff = m["sects"][("__TEXT", "__stubs")]
-    binds = {v: val for v, kind, val, _ in m["fixups"] if kind == "bind"}
-    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
-    out = {}
-    for a in range(saddr, saddr + ssize, STUB_SIZE):
-        adrp, ldr, br = md.disasm(m["data"][soff + a - saddr:soff + a - saddr + STUB_SIZE], a)
-        assert (adrp.mnemonic, ldr.mnemonic, br.mnemonic) == ("adrp", "ldr", "br"), (hex(a), adrp.mnemonic)
-        out[a] = binds[adrp.operands[1].imm + ldr.operands[1].mem.disp]
-    return out
-
-def iter_functions(text_addr: int, text_bytes: bytes, fstarts: list) -> object:
+def iter_functions(text_addr: int, text_bytes: bytes, fstarts: list) -> Iterator[tuple[int, list[Any]]]:
     """Yield (start, capstone insns) per LC_FUNCTION_STARTS range inside __text; undecodable words are '.byte' items."""
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True; md.skipdata = True
     tend = text_addr + len(text_bytes)
@@ -133,8 +123,3 @@ def iter_functions(text_addr: int, text_bytes: bytes, fstarts: list) -> object:
     bounds = inside + [tend]
     for idx, start in enumerate(inside):
         yield start, list(md.disasm(text_bytes[start - text_addr:bounds[idx + 1] - text_addr], start))
-
-def decode_functions(text_addr: int, text_bytes: bytes, fstarts: list) -> tuple[dict, set]:
-    """addr -> list of capstone insns for each function inside __text; plus the start set."""
-    tend = text_addr + len(text_bytes)
-    return dict(iter_functions(text_addr, text_bytes, fstarts)), {a for a in fstarts if text_addr <= a < tend}

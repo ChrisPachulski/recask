@@ -5,6 +5,7 @@ Library; imported by recompile.py and its plug-in families (lift_scalar.py, lift
 # imports and constants
 ###############
 from __future__ import annotations
+from typing import Any
 from capstone.arm64 import ARM64_OP_REG, ARM64_OP_MEM, ARM64_SFT_LSL, ARM64_SFT_LSR, ARM64_SFT_ASR, ARM64_SFT_ROR
 
 CC = {1: "(c->ZF)", 2: "(!c->ZF)", 3: "(c->CF)", 4: "(!c->CF)", 5: "(c->NF)", 6: "(!c->NF)",
@@ -43,10 +44,10 @@ def wr(kind: str, idx: int, w: int, val: str) -> str:
     base = "c->SP" if kind == "sp" else "c->X[%d]" % idx
     return ("%s = (uint64_t)(uint32_t)(%s);" % (base, val) if w == 32 else "%s = (uint64_t)(%s);" % (base, val)) + publish(kind, idx)
 
-def op_imm(o: object) -> int:
+def op_imm(o: Any) -> int:
     return o.imm
 
-def shifted_reg(ins: object, o: object, w: int) -> str:
+def shifted_reg(ins: Any, o: Any, w: int) -> str:
     """Value of a (possibly shifted/extended) register operand, as an unsigned C expr of width w."""
     kind, idx, rw = reg_parts(ins.reg_name(o.reg))
     v = rd(kind, idx, w)
@@ -62,14 +63,14 @@ def shifted_reg(ins: object, o: object, w: int) -> str:
         return "ror%d(%s, %d)" % (w, v, amt)
     raise NotImplementedError("shift %d" % o.shift.type)
 
-def has_vector(ins: object) -> bool:
+def has_vector(ins: Any) -> bool:
     """True when any register operand carries a vector arrangement (v0.4s) or a lane index (v1.h[0])."""
     return any(o.type == ARM64_OP_REG and (o.vas or o.vector_index >= 0) for o in ins.operands)
 
 ###############
 # memory
 ###############
-def mem_addr(ins: object, o: object, insns_imm: int | None) -> tuple[str, str, str]:
+def mem_addr(ins: Any, o: Any, insns_imm: int | None) -> tuple[str, str, str]:
     """Return (addr_expr, writeback_stmt_pre, writeback_stmt_post) for a MEM operand."""
     if o.type != ARM64_OP_MEM: raise NotImplementedError("operand is not memory")  # o.mem would read the union
     m = o.mem

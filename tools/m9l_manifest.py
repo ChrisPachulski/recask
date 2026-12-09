@@ -6,6 +6,7 @@ Run bare: sbtenv/bin/python tools/m9l_manifest.py <build_dir> <out.json> [<other
 ###############
 from __future__ import annotations
 import hashlib, json, os, sys
+from typing import Callable
 
 SKIP = {"compile_stats.json"}                                          # per-job timings and RSS: differ every run
 EXE = "translated"
@@ -40,7 +41,7 @@ def groups(m: dict[str, str]) -> dict[str, int]:
     obj = sum(r.endswith(".o") for r in m)
     return {"objects": obj, "executable": int(EXE in m), "generated": len(m) - obj - int(EXE in m)}
 
-def digest(m: dict[str, str], keep: object) -> str:
+def digest(m: dict[str, str], keep: Callable[[str], bool]) -> str:
     """sha256 over the sorted (path, entry) rows that keep(path) selects."""
     return hashlib.sha256("".join("%s\t%s\n" % (r, m[r]) for r in sorted(m) if keep(r)).encode()).hexdigest()
 

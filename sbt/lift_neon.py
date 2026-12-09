@@ -6,6 +6,7 @@ its base mnemonic is in MNEMONICS. Library; proven by sbt/microtest.py cases_neo
 ###############
 from __future__ import annotations
 import re, struct
+from typing import Any
 from capstone import arm64 as A64
 from capstone.arm64 import ARM64_OP_REG, ARM64_OP_IMM, ARM64_OP_FP, ARM64_OP_MEM, ARM64_SFT_LSL, ARM64_SFT_MSL
 from cgen import reg_parts, rd, wr, simd_load, simd_store
@@ -185,7 +186,7 @@ static inline float n_h2fq(uint64_t h){float f=n_h2f(h); return f!=f?n_flt32(n_b
 static inline uint64_t n_sats(__int128 v,int e){__int128 hi=((__int128)1<<(e-1))-1, lo=-hi-1; return (uint64_t)(v>hi?hi:v<lo?lo:v);}
 static inline uint64_t n_satu(__int128 v,int e){__int128 hi=((__int128)1<<e)-1; return (uint64_t)(v>hi?hi:v<0?0:v);}
 static inline uint64_t n_sqshl(int64_t a,uint64_t b,int e){int s=(int8_t)(uint8_t)b; if(s<0) return (uint64_t)(a>>(-s>63?63:-s));
-  if(a==0) return 0; if(s>=e) return n_sats(a<0?-((__int128)1<<100):((__int128)1<<100),e); return n_sats((__int128)a<<s,e);}
+  if(a==0) return 0; if(s>=e) return n_sats(a<0?-((__int128)1<<100):((__int128)1<<100),e); return n_sats((__int128)((unsigned __int128)(__int128)a<<s),e);}
 static inline uint64_t n_srshl(int64_t a,uint64_t b){int s=(int8_t)(uint8_t)b; if(s>=0) return s>=64?0:(uint64_t)a<<s;
   if(-s>64) return 0; return (uint64_t)(((__int128)a+((__int128)1<<(-s-1)))>>-s);}
 static inline uint64_t n_urshl(uint64_t a,uint64_t b){int s=(int8_t)(uint8_t)b; if(s>=0) return s>=64?0:a<<s;
@@ -263,7 +264,7 @@ static inline V128 n_xar(V128 n,V128 m,int k){V128 r; for(int i=0;i<2;i++) r.u64
 ###############
 # element access layer
 ###############
-def vinfo(ins: object, o: object) -> tuple[str, int, int, int, int]:
+def vinfo(ins: Any, o: Any) -> tuple[str, int, int, int, int]:
     """(kind, index, esize, count, lane) of a register operand; scalars are count 1, lane -1."""
     kind, idx, w = reg_parts(ins.reg_name(o.reg))
     if kind != "v": return (kind, idx, w, 1, -1)
@@ -522,7 +523,7 @@ def lift_fmov(ins: object, m: str, ops: list) -> str:
 ###############
 # structure loads and stores
 ###############
-def lift_mem(ins: object, m: str, ops: list) -> str:
+def lift_mem(ins: Any, m: str, ops: list) -> str:
     """ld1-4 / st1-4 (multiple, interleaved, single lane) and ld1r-4r, with imm or register post-index."""
     mi = next(k for k, o in enumerate(ops) if o.type == ARM64_OP_MEM)
     vl = [vinfo(ins, o) for o in ops[:mi]]
@@ -574,7 +575,7 @@ def lift_pmull(ins: object, m: str, ops: list) -> str:
     body = ["_r.u16[%d]=(uint16_t)n_clmul8(_a.u8[%d],_b.u8[%d]);" % (j, 8 * hi + j, 8 * hi + j) for j in range(8)]
     return finish([("a", a[1]), ("b", b[1])], "{0}", body, 128, d[1])
 
-def lift_crypto(ins: object, m: str, ops: list) -> str:
+def lift_crypto(ins: Any, m: str, ops: list) -> str:
     """SHA-1/256/512, SM3, SM4 and SHA-3 (eor3, bcax, rax1, xar) on whole V registers through the n_ helpers."""
     r = [reg_parts(ins.reg_name(o.reg))[1] for o in ops if o.type == ARM64_OP_REG]
     v = ["c->V[%d]" % k for k in r] + ["", ""]
@@ -602,7 +603,7 @@ MNEMONICS: set = set(DISPATCH)
 ###############
 # lifting
 ###############
-def scalar_form(ins: object, m: str) -> bool:
+def scalar_form(ins: Any, m: str) -> bool:
     """True for a scalar-register form lifted here: SCALAR mnemonics, and h forms of the fp ops computed via f32."""
     return m in SCALAR or m in CRYPTO or (m in HALF_F32 and ins.reg_name(ins.operands[0].reg)[0] == "h")
 

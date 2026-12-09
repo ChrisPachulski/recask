@@ -1,8 +1,7 @@
 """Adversarial bed for gdyld: builds every tests/adv program for arm64 (guest) and x86_64 (oracle), records the
 native stdout+exit as expected output, translates each arm64 build with sbt/gdyld.py and diffs its stdout+exit
 against the oracle (MATCH; LIMIT for a case that shows a known limit and differs), checks that unsupported cases stop
-loudly at link or run time (LOUD-OK), and probes the shared Apple-arm64 varargs core (sbt/gvarargs.h, used by gdyld
-and, where present, the printf bridge of sbt/e2e_http.py).
+loudly at link or run time (LOUD-OK), and probes the shared Apple-arm64 varargs core (sbt/gvarargs.h + sbt/gbridge.hpp sp_printf).
 """
 
 ###############
@@ -10,7 +9,6 @@ and, where present, the printf bridge of sbt/e2e_http.py).
 
 from __future__ import annotations
 
-import ast
 import os
 import re
 import shutil
@@ -22,7 +20,7 @@ ADV = os.path.dirname(os.path.abspath(__file__))
 LANE = os.path.dirname(os.path.dirname(ADV))
 SBT = os.environ.get("ADV_SBT") or os.path.join(LANE, "sbt")         # ADV_SBT: another translator (a pre-fix baseline)
 GDYLD = os.path.join(SBT, "gdyld.py")
-E2E = os.path.join(SBT, "e2e_http.py")
+GBRIDGE = os.path.join(SBT, "gbridge.hpp")
 GVARARGS = os.path.join(SBT, "gvarargs.h")
 sys.path.insert(0, SBT)
 import gdyld  # noqa: E402  (lane library under test)
@@ -369,11 +367,16 @@ def decode_status(name: str, report: list[str]) -> str:
     return "translated DECODE-MISS: undecoded %s; decoded %s" % (missed, decoded) if missed or decoded else ""
 
 
-def e2e_consts(path: str) -> dict[str, object]:
-    """Literal string/dict constants of e2e_http.py, read via ast without executing it."""
-    tree = ast.parse(open(path).read())
-    return {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
-            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in ("HOST_RT", "SPECIAL")}
+def gbridge_printf(path: str) -> tuple[str, str]:
+    """(VA/S/RET macro lines, sp_printf body) read from gbridge.hpp; raises ValueError if missing."""
+    text = open(path).read()
+    if '#include "gvarargs.h"' not in text:
+        raise ValueError("gbridge.hpp no longer includes gvarargs.h")
+    macros = "\n".join(ln for ln in text.splitlines() if re.match(r"^#define (?:VA|S|RET)\(", ln))
+    m = re.search(r"static void sp_printf\(CPU\* c, int\)\s*\{([^}]+)\}", text)
+    if not macros or not m:
+        raise ValueError("gbridge.hpp missing VA/S/RET macros or sp_printf body")
+    return macros, m.group(1).strip()
 
 
 def slot(kind: str, expr: str) -> str:
@@ -381,8 +384,8 @@ def slot(kind: str, expr: str) -> str:
     return {"d": "D(%s)" % expr, "L": "D(%s)" % expr, "p": "(uint64_t)(uintptr_t)(%s)" % expr}.get(kind, "(uint64_t)(int64_t)(%s)" % expr)
 
 
-def probe_c(gvarargs: str, printf_body: str) -> str:
-    """C program running the shared varargs core and e2e's printf body on simulated guest slots vs native snprintf."""
+def probe_c(gvarargs: str, macros: str, printf_body: str) -> str:
+    """C program running the shared varargs core and gbridge sp_printf on simulated guest slots vs native snprintf."""
     cases = []
     for name, fmt, args in VA_CASES:
         cases.append('  { uint64_t va[]={%s}; char got[512], want[512]; if(!setjmp(jb)){ gfmt(got,sizeof got,"%s",va);'
@@ -398,7 +401,7 @@ static jmp_buf jb; static int scratch;
 typedef struct { uint64_t X[31]; uint64_t SP; } CPU;
 static void die(const char*what,uint64_t a){ (void)a; printf("TRAP %s\n",what); longjmp(jb,1); }
 static uint64_t D(double d){ uint64_t u; memcpy(&u,&d,8); return u; }
-""" + gvarargs + r"""
+""" + macros + "\n" + gvarargs + r"""
 int main(void){
 """ + "\n".join(cases) + r"""
   { static char big[9001]; memset(big,'x',9000); big[9000]=0; uint64_t va[]={(uint64_t)(uintptr_t)big};
@@ -418,17 +421,19 @@ int main(void){
 
 def gfmt_probe(sdk: str) -> list[str]:
     """Compile and run the varargs-bridge probe; return its CASE/TRAP lines."""
-    if not os.path.exists(E2E):
-        return ["probe SKIPPED: %s (it holds the printf bridge body under test) is not in this tree" % os.path.basename(E2E)]
-    consts = e2e_consts(E2E)
-    if '#include "gvarargs.h"' not in consts["HOST_RT"]:
-        return ["probe FAIL: e2e_http.py HOST_RT no longer includes gvarargs.h, so this probe would test dead code"]
+    if not os.path.exists(GBRIDGE):
+        return ["probe FAIL: %s is missing" % os.path.basename(GBRIDGE)]
+    try:
+        macros, printf_body = gbridge_printf(GBRIDGE)
+    except ValueError as e:
+        return ["probe FAIL: %s" % e]
+    os.makedirs(BUILD, exist_ok=True)
     gfmt = open(GVARARGS).read()
     src = os.path.join(BUILD, "gfmt_probe.c")
     exe = os.path.join(BUILD, "gfmt_probe")
     with open(src, "w") as fh:
-        fh.write(probe_c(gfmt, consts["SPECIAL"]["_printf"]))
-    r = run(["/usr/bin/clang", "-O1", "-w", "-isysroot", sdk, "-arch", "x86_64", "-o", exe, src])
+        fh.write(probe_c(gfmt, macros, printf_body))
+    r = run(["/usr/bin/clang", "-O1", "-Wall", "-Wextra", "-Wno-unused-function", "-isysroot", sdk, "-arch", "x86_64", "-o", exe, src])
     if r.returncode:
         return ["probe build FAIL: " + r.stderr.strip()[:600]]
     p = run([exe], timeout=RUN_TIMEOUT)
@@ -446,7 +451,7 @@ for t in ([""] if TESTS is ALL else [os.path.join(a, n) for a in ARCHES for n in
     shutil.rmtree(os.path.join(BUILD, t), ignore_errors=True)
 print("lane gdyld runner present: %s" % os.path.exists(GDYLD))
 print("\n".join(oracle(TESTS, SDK)))
-print("--- shared varargs core (sbt/gvarargs.h, included by e2e_http.py HOST_RT) + e2e _printf body vs native snprintf")
+print("--- shared varargs core (sbt/gvarargs.h + sbt/gbridge.hpp sp_printf) vs native snprintf")
 PROBE = gfmt_probe(SDK)
 print("\n".join(PROBE))
 VERDICTS += [(ln.split()[1], ln.split()[2]) for ln in PROBE if ln.startswith("CASE ")]

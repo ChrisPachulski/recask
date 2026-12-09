@@ -8,7 +8,8 @@ every Swift import the corpus database lacks, so the Swift beds run it."""
 ###############
 from __future__ import annotations
 import concurrent.futures, functools, hashlib, json, os, re, subprocess
-import gswift
+from typing import Any
+import gswift_ir
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "build", "swift_iface")                    # probe sources and their IR, by content
@@ -42,16 +43,16 @@ INFER_RE = re.compile(r"generic parameter '\w+' could not be inferred")
 # the probe calls it on a concrete conformer instead (T0_0 becomes a typealias of it), which dispatches to the default statically
 CONFORMERS = {
     "Sequence": ["public struct GswSelfIter: Sequence, IteratorProtocol { public mutating func next() -> Int? { nil } }",
-                 "public struct GswColl: Collection { public var startIndex: Int { 0 }; public var endIndex: Int { 1 }\n"
-                 "  public subscript(i: Int) -> Int { i }; public func index(after i: Int) -> Int { i + 1 } }"],
-    "Collection": ["public struct GswColl: Collection { public var startIndex: Int { 0 }; public var endIndex: Int { 1 }\n"
-                   "  public subscript(i: Int) -> Int { i }; public func index(after i: Int) -> Int { i + 1 } }"],
+                 ("public struct GswColl: Collection { public var startIndex: Int { 0 }; public var endIndex: Int { 1 }\n"
+                  "  public subscript(i: Int) -> Int { i }; public func index(after i: Int) -> Int { i + 1 } }")],
+    "Collection": [("public struct GswColl: Collection { public var startIndex: Int { 0 }; public var endIndex: Int { 1 }\n"
+                    "  public subscript(i: Int) -> Int { i }; public func index(after i: Int) -> Int { i + 1 } }")],
     "Comparable": ["public struct GswCmp: Comparable { var x = 0; public static func < (a: GswCmp, b: GswCmp) -> Bool { a.x < b.x } }"],
     "Hashable": ["public struct GswHash: Hashable { var x = 0 }"],
     "LocalizedError": ["public struct GswLErr: LocalizedError {}"],
     "Error": ["public struct GswNSErr: CustomNSError {}"],
-    "_SwiftNewtypeWrapper": ["public struct GswNewtype: _SwiftNewtypeWrapper, Hashable { public var rawValue: Int\n"
-                             "  public init(rawValue: Int) { self.rawValue = rawValue } }"],
+    "_SwiftNewtypeWrapper": [("public struct GswNewtype: _SwiftNewtypeWrapper, Hashable { public var rawValue: Int\n"
+                              "  public init(rawValue: Int) { self.rawValue = rawValue } }")],
     "TextOutputStream": ["public struct GswOut: TextOutputStream { public mutating func write(_ s: String) {} }"],
 }
 # runtime entry points have no interface: each gets a snippet whose -Onone (or -O) IR calls it
@@ -104,13 +105,14 @@ RUNTIME = {
 ###############
 # demangle trees
 ###############
-def parse_tree(lines: list[str]) -> dict:
+def parse_tree(lines: list[str]) -> dict[str, Any] | None:
     """Indented `kind=..., text=..., index=...` lines -> nested {'k', 't', 'i', 'c'}."""
-    root, stack = None, []
+    root: dict[str, Any] | None = None
+    stack: list[dict[str, Any]] = []
     for ln in lines:
         m = NODE_RE.match(ln)
         if not m: continue
-        node = {"k": m.group(2), "t": m.group(3), "i": int(m.group(4)) if m.group(4) else None, "c": []}
+        node: dict[str, Any] = {"k": m.group(2), "t": m.group(3), "i": int(m.group(4)) if m.group(4) else None, "c": []}
         depth = len(m.group(1)) // 2
         stack = stack[:depth]
         if stack: stack[-1]["c"].append(node)
@@ -121,7 +123,9 @@ def parse_tree(lines: list[str]) -> dict:
 def trees(names: list[str]) -> dict[str, dict]:
     """Mangled name ('_$s...') -> its demangle tree (Global node)."""
     r = subprocess.run(["xcrun", "swift-demangle", "-tree-only"], input="\n".join(n[1:] for n in names), capture_output=True, text=True, timeout=300)
-    out, cur, buf = {}, None, []
+    out: dict[str, dict[str, Any] | None] = {}
+    cur: str | None = None
+    buf: list[str] = []
     for ln in r.stdout.splitlines() + ["Demangling for <end>"]:
         if ln.startswith("Demangling for "):
             if cur: out["_" + cur] = parse_tree(buf)
@@ -154,7 +158,7 @@ def nominal(n: dict, st: dict, ctx: list | None = None) -> str:
     own = st["ren"].get(name["t"]) if parent["k"] == "Module" and parent["t"] == "__C" else None
     text = own or base + ident(name)
     nargs = st["ctx"].get(name["t"], 0) if ctx is not None else 0
-    if nargs:
+    if nargs and ctx is not None:
         text += "<%s>" % ", ".join("T%d_%d" % (len(ctx) - 1, i) for i in range(nargs))
         ctx.append(nargs)                                              # ctx: [marker, count at depth 0, count at depth 1, ...]
     return text
@@ -202,10 +206,12 @@ def tuple_elem(e: dict, st: dict) -> str:
     lbl = kid(e, "TupleElementName")
     return ("%s: " % lbl["t"] if lbl else "") + ty(e["c"][-1], st) + ("..." if kid(e, "VariadicMarker") else "")
 
-def fn_parts(n: dict) -> tuple[list[dict], dict, bool]:
+def fn_parts(n: dict) -> tuple[list[dict], dict | None, bool]:
     """(argument element nodes, return type node, throws) of a function type node."""
     if kid(n, "AsyncAnnotation") or kid(n, "TypedThrowsAnnotation"): raise NotImplementedError("async or typed throws")
-    at = kid(n, "ArgumentTuple")["c"][0]["c"][0]
+    at_node = kid(n, "ArgumentTuple")
+    assert at_node is not None
+    at = at_node["c"][0]["c"][0]
     args = at["c"] if at["k"] == "Tuple" else [{"k": "TupleElement", "t": None, "i": None, "c": [at]}]
     return args, kid(n, "ReturnType"), kid(n, "ThrowsAnnotation") is not None
 
@@ -216,6 +222,7 @@ def fn_type(n: dict, st: dict, top: bool) -> str:
     if top: pre = {"FunctionType": "@escaping ", "AutoClosureType": "@autoclosure ", "EscapingAutoClosureType": "@autoclosure @escaping ",
                    "EscapingObjCBlock": "@escaping "}.get(n["k"], "") + pre
     elif n["k"] in AUTOCLOSURE: raise NotImplementedError("autoclosure inside a type")
+    assert ret is not None
     return "%s(%s)%s -> %s" % (pre, ", ".join(ty(a["c"][-1], st) for a in args), " throws" if throws else "", ty(ret, st))
 
 ###############
@@ -301,6 +308,7 @@ def closure_literal(t: dict, st: dict) -> str:
     """A closure literal of function type t: the call then passes a function of the probe's module, whose IR lowering is how the host calls a guest closure there (gswift.closure_args)."""
     args, ret, throws = fn_parts(t)
     ps = ", ".join("c%d: %s" % (i, ty(a["c"][-1], st)) for i, a in enumerate(args))
+    assert ret is not None
     return "{ (%s)%s -> %s in fatalError() }" % (ps, " throws" if throws else "", ty(ret, st))
 
 def call_args(names: list[str], lbls: list[str | None], args: list[dict], st: dict) -> str:
@@ -323,6 +331,8 @@ def probe(g: dict, st: dict) -> str:
     acc = ACCESSORS.get(k)
     if acc: e = e["c"][0]
     depth = [0]
+    selfty: str | None
+    esigs: list[dict[str, Any]]
     if k == "TypeMetadataAccessFunction":
         selfty, proto, esigs, params, throws, ret = nominal(e["c"][0]["c"][0], st, depth), None, [], [], False, "Any.Type"
         body, selfp = "return %s.self" % selfty, []
@@ -330,8 +340,10 @@ def probe(g: dict, st: dict) -> str:
         if e["k"] not in ("Function", "Allocator", "Variable", "Subscript"): raise NotImplementedError("entity " + e["k"])
         tnode, proto, esigs = ctx_info(e["c"][0])
         selfty = ("T0_0" if proto else nominal(tnode, st, depth)) if tnode else None
-        ftype = kid(e, "Type")["c"][0] if kid(e, "Type") else None
+        tkid = kid(e, "Type")
+        ftype = tkid["c"][0] if tkid else None
         if ftype and ftype["k"] == "DependentGenericType": esigs = esigs + [ftype["c"][0]]; ftype = ftype["c"][1]["c"][0]
+        assert ftype is not None
         args, retn, throws = ([], ftype, False) if e["k"] == "Variable" else fn_parts(ftype)
         names = ["a%d" % i for i in range(len(args))]
         params = ["_ %s: %s" % (nm, ty(a["c"][-1], st, True)) for nm, a in zip(names, args)]
@@ -359,7 +371,9 @@ def probe(g: dict, st: dict) -> str:
     where += [r for r in st["reqs"] if r not in where]
     conf = ""
     if st["conf"]:                                                     # Self is a concrete conformer: its constraints hold by construction
-        conf = "%s\npublic typealias T0_0 = %s\n" % (st["conf"], re.search(r"struct (\w+)", st["conf"]).group(1))
+        cm = re.search(r"struct (\w+)", st["conf"])
+        assert cm is not None
+        conf = "%s\npublic typealias T0_0 = %s\n" % (st["conf"], cm.group(1))
         gen, where = [p for p in gen if p != "T0_0"], [r for r in where if "T0_0" not in r]
     shown = " ".join(selfp + params) + ret
     params = params + ["_ g%d: %s.Type" % (i, p) for i, p in enumerate(gen) if not re.search(r"\b%s\b" % p, shown)]   # Swift: every parameter used
@@ -387,7 +401,7 @@ def compile_ir(src: str, arch: str, sdk: str) -> tuple[str | None, str]:
     tmp = ".%d.tmp" % os.getpid()                              # per process: parallel beds share this cache
     open(path + tmp, "w").write(src)
     os.replace(path + tmp, path)                               # never truncated under another process's swiftc
-    r = subprocess.run(["xcrun", "swiftc", "-target", probe_target(arch, sdk), "-sdk", sdk, "-emit-ir"] + gswift.swiftc_flags(path) + [path, "-o", out + tmp],
+    r = subprocess.run(["xcrun", "swiftc", "-target", probe_target(arch, sdk), "-sdk", sdk, "-emit-ir"] + gswift_ir.swiftc_flags(path) + [path, "-o", out + tmp],
                        capture_output=True, text=True, timeout=600)
     if r.returncode: open(out + ".err", "w").write(r.stderr); return None, r.stderr
     os.replace(out + tmp, out)
@@ -440,9 +454,9 @@ def both_arches(src: str, sdk: str) -> tuple[dict | None, str, dict]:
     if x is None: return None, err, {}
     a, err = compile_ir(src, "arm64", sdk)
     if a is None: return None, err, {}
-    fx, fa = gswift.ir_functions(x), gswift.ir_functions(a)
+    fx, fa = gswift_ir.ir_functions(x), gswift_ir.ir_functions(a)
     merged = {n: s for n, s in fx.items() if fa.get(n) == s}
-    return merged, "", gswift.closure_args(a, merged)
+    return merged, "", gswift_ir.closure_args(a, merged)
 
 def runtime_sig(name: str, sdk: str) -> tuple[dict | None, str, dict]:
     """A runtime entry point from its snippet (default flags -Onone)."""
@@ -455,10 +469,10 @@ def runtime_sig(name: str, sdk: str) -> tuple[dict | None, str, dict]:
 def derive_one(name: str, g: dict | None, sdk: str) -> tuple[dict | None, str, dict]:
     """(signature or None, how it was derived or why not, {IR parameter index: signature of a Swift function the host is handed there}) of one symbol."""
     if name in RUNTIME: return runtime_sig(name, sdk)
-    if name in gswift.ABI_SIGS: return gswift.parse_spec(gswift.ABI_SIGS[name]), "abi rule", {}
+    if name in gswift_ir.ABI_SIGS: return gswift_ir.parse_spec(gswift_ir.ABI_SIGS[name]), "abi rule", {}
     if g is None: return None, "no demangle tree", {}
     e = g["c"][0]
-    if e["k"] in RULES: return gswift.parse_spec(RULES[e["k"]]), "rule", {}
+    if e["k"] in RULES: return gswift_ir.parse_spec(RULES[e["k"]]), "rule", {}
     twin = e["k"] == "Constructor"                                     # fc (initializing) is lowered like its fC (allocating) twin
     tree = {**g, "c": [{**e, "k": "Allocator"}] + g["c"][1:]} if twin else g
     target = name[:-1] + "C" if twin else name
@@ -483,9 +497,3 @@ def derive(names: list[str], sdk: str) -> dict[str, tuple[dict | None, str, dict
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         res = list(pool.map(lambda n: derive_one(n, tr.get(n), sdk), names))
     return dict(zip(names, res))
-
-def same_sig(a: dict, b: dict) -> bool:
-    """Equal lowering: the same convention, results and ordinary parameters in order, and the same special registers (where swiftself sits in the IR list does not matter)."""
-    ordinary = lambda s: [p for p in s["params"] if not p["a"]]
-    special = lambda s: sorted((p["a"], p["t"]) for p in s["params"] if p["a"])
-    return a["cc"] == b["cc"] and a["ret"] == b["ret"] and a["rx"] == b["rx"] and ordinary(a) == ordinary(b) and special(a) == special(b)

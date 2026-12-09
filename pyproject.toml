@@ -1,0 +1,24 @@
+[tool.ruff]
+target-version = "py39"
+exclude = ["sbtenv", "guestrt/src", "**/build", "**/build_*", "**/work"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "W", "ISC", "RUF100"]
+# Respect the repository's dense functional-coder style (compact one-liners, lambdas, multi-imports, wide inline comments)
+ignore = ["E401", "E501", "E701", "E702", "E731", "E741", "ISC001"]
+
+[tool.ruff.lint.per-file-ignores]
+# Standalone runners that prepend sbt/ to sys.path before importing translator modules
+"guestrt/census_rt.py" = ["E402"]
+"sbt/cases_m3a2_cf.py" = ["E402"]
+"tests/fp16/run_fp16_loud.py" = ["E402"]
+"tests/m4a_adv/run_ix.py" = ["E402"]
+"tests/m4a_adv/run_ui2.py" = ["E402"]
+"tests/uiguard/run_uiguard.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.9"
+mypy_path = "sbt"
+ignore_missing_imports = true
+follow_imports = "silent"
+

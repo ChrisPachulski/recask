@@ -12,16 +12,20 @@ Most runners write their builds to a `build/` or `build_*/` directory next to th
 ## Run the beds
 
 ```sh
-sbtenv/bin/python tools/run_beds.py [--jobs=N] [--log=<dir>] [bed names ...]
+sbtenv/bin/python tools/run_beds.py [--fast] [--jobs=N] [--log=<dir>] [bed names ...]
 ```
 
-With no names it runs every bed, 4 at a time (`--jobs`), and writes one log per bed to `tests/beds_logs/` (`--log`).
+With no names it runs every bed, 4 at a time (`--jobs`), and writes one log per bed to `tests/beds_logs/` (`--log`). `--fast` runs the static gate, all four batched instruction microtest beds, and the fast control-flow/flags/FP16/ABI/gate beds.
 It prints one line per bed (name, exit status, seconds, and the last line of its log that looks like a summary), then a total line that lists the beds that exited nonzero.
 Every bed exits 1 when a case fails, and `run_beds.py` exits 1 when any bed does. A case passes on MATCH, LOUD-OK, LIMIT, LIMIT-FIXED, PASS or OK; a run that timed out never matches, even when the native run timed out too. The only failures allowed are the known gaps a runner lists with their reason (`m5b_cb`: `c1_cfuncs` and `c5_fts`, both in [limits.md](limits.md)). Each bed ends with a `gate:` line naming what failed (`sbt/gate.py`).
 
 | Bed | Runner | What it checks |
 |---|---|---|
+| `static` | `tools/check_static.py` | `ruff` lint (`pyproject.toml`), `mypy` type checking, `sbt/` import-layer boundaries, `cgen.publish()` SP invariant, 100% function annotations in `sbt/` + `tools/`, and no bare `except:`. |
 | `microtest_forms`, `microtest_core`, `microtest_m45`, `microtest_m67` | `sbt/microtest.py` with case modules | Instruction snippets, lifted and compiled for x86-64, compared with Unicorn on `x0`-`x30` and `sp`, and on NZCV, the vector registers and memory where a case asks. |
+| `fuzz_lift` | `tools/fuzz_lift.py` | Batched differential fuzzer generating random multi-instruction scalar, flag/fusion, bitfield, and NEON sequences compared against Unicorn (with delta shrinking on mismatch). |
+| `formal_z3` | `tests/formal/verify_lifter_z3.py` | Exhaustive Z3 SMT bitvector and IEEE-754 proofs for `flags_add`, all 70 compare-branch fusion rules in `sbt/recompile.FUSED`, and NEON saturating shift/multiply helpers (`n_sqshl`, `n_sqdmulh`, `n_sqrdmulh`). |
+| `formal_send_cache` | `tests/formal/verify_send_cache_model.py` | Exhaustive BFS model check of `tests/formal/ObjCSendCache.tla` (`sbt/gobjc.hpp`'s seqlock send cache), plus 3 negative controls verifying stale hits are caught when any safeguard is omitted. |
 | `m3a2_cf` | `sbt/cases_m3a2_cf.py` | Whole arm64 snippets with branches and jump tables, lifted and compared with Unicorn. |
 | `check_ab_exit` | `tests/perf/check_ab_exit.py` | `ab_translate.py` and `ab_perf.py` exit nonzero on a translation error and on an output mismatch. |
 | `adv` | `tests/adv/run_adv.py` | Adversarial programs against the native build, and cases that must stop loudly at link or run time. |
@@ -40,6 +44,9 @@ Every bed exits 1 when a case fails, and `run_beds.py` exits 1 when any bed does
 | `send_cache` | `tests/m7b/run_send_cache.py` | One send site under swizzling, method changes, forwarding, KVO and two threads, against the native build. |
 | `heapguard` | `tests/heapguard/run_heapguard.py` | `GDYLD_HEAP_GUARD` stops overflows, use after free and double frees; `GDYLD_PROFILE` writes no guest names. |
 | `abi` | `tests/abi/run_abi.py` | Host functions whose array element type differs between arm64 and x86-64 macOS. |
+| `guestrt_layout` | `guestrt/verify_layout.py` | Verifies all 50 `sizeof`/`alignof`/`offsetof` libc++ layout probes and `std::string` long-flag disassembly match between the host SDK and `guestrt/lib`. |
+| `m4a_ix` | `tests/m4a_adv/run_ix.py` | Interior entry points, sorted chunk lookup tables, cross-chunk declarations, and `dlsym` calls into the main image. |
+| `m4a_ui2` | `tests/m4a_adv/run_ui2.py` | Additional UI-guard routes including stops inside `+load` and constructors under `GDYLD_INIT_ONLY`. |
 
 ## Your own beds
 
@@ -51,10 +58,8 @@ Every bed runs with the same Python as `run_beds.py`, from the repository root.
 
 ## Runners outside the default list
 
-- `tests/m4a_adv/run_ix.py` — interior entry points, the address lookup tables and calls into the main image through `dlsym`.
-- `tests/m4a_adv/run_ui2.py` — more UI-guard routes, including stops inside `+load` and constructors under `GDYLD_INIT_ONLY`.
 - `tests/perf/run_perf.py` — speed of translated benchmarks against native builds, after checking that their output matches.
-- `guestrt/verify_layout.py` and `guestrt/census_rt.py` — the guest C++ runtime checks described in [guestrt/BUILD.md](../guestrt/BUILD.md).
+- `guestrt/census_rt.py` — guest C++ runtime instruction census described in [guestrt/BUILD.md](../guestrt/BUILD.md).
 
 ## Single instructions
 

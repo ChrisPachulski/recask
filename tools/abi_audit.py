@@ -8,6 +8,7 @@ Usage: abi_audit.py <gdyld build dir> <classes json>   Run bare: sbtenv/bin/pyth
 ###############
 from __future__ import annotations
 import json, os, re, subprocess, sys
+from typing import Any
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "sbt"))
@@ -34,7 +35,7 @@ def imported(classes: str) -> set[str]:
     d = json.load(open(classes))
     return {n[1:].split("$")[0] for k in AUDITED for n in d.get(k, []) if n.startswith("_")}
 
-def fields(t: object, base: int) -> tuple:
+def fields(t: Any, base: int) -> tuple:
     """(field name, bit offset, size) rows of a record type, anonymous members flattened."""
     out = []
     for f in t.get_fields():
@@ -43,10 +44,10 @@ def fields(t: object, base: int) -> tuple:
         if not f.spelling: out += list(fields(f.type.get_canonical(), off))
     return tuple(out)
 
-def shape(t: object) -> tuple:
+def shape(t: Any) -> tuple:
     """A comparable view of a type: canonical spelling, size, align, and the pointee's or record's layout."""
     c = t.get_canonical()
-    view = (c.spelling, c.get_size(), c.get_align())
+    view: tuple[Any, ...] = (c.spelling, c.get_size(), c.get_align())
     if c.kind == ci.TypeKind.POINTER:
         p = c.get_pointee().get_canonical()
         if p.kind not in (ci.TypeKind.FUNCTIONPROTO, ci.TypeKind.FUNCTIONNOPROTO, ci.TypeKind.VOID):

@@ -55,6 +55,7 @@ static bool gd_stop_trace;                                    /* GDYLD_CRASH_TRA
   fprintf(stderr, "FATAL: %s: %s\n", what, name); fflush(stderr);
   stop70();
 }
+#define GD_ASSERT(cond, msg) do { if (__builtin_expect(!(cond), 0)) die_name("internal invariant failed", msg); } while (0)
 extern "C" void gd_die(const char* what, uint64_t a) { die(what, a); }
 extern "C" void unsupported(CPU* c, uint64_t a) { (void)c; die("unsupported instruction at", a); }
 #include "gvarargs.h"

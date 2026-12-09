@@ -8,6 +8,9 @@ witness table / heap destroyer reached from them. Writes out_dir/swift_gen.hpp. 
 ###############
 from __future__ import annotations
 import concurrent.futures, functools, hashlib, json, os, re, struct, subprocess
+from typing import Any
+import gswift_iface
+from gswift_ir import (ABI_SIGS, SCALARS, closure_args, ir_functions, parse_spec, swiftc_flags, witness_pairs)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LANE = os.path.dirname(HERE)
@@ -18,14 +21,8 @@ CORPUS = sorted([os.path.join(HERE, "swift_corpus", f) for f in os.listdir(os.pa
 IR_CACHE = os.path.join(HERE, "build", "swift_ir")
 TARGET = "%s-apple-macos13"
 JOBS = 8
-SCALARS = {"i1": ("bool", 1), "i8": ("uint8_t", 1), "i16": ("uint16_t", 2), "i32": ("uint32_t", 4), "i64": ("uint64_t", 8),
-           "ptr": ("void*", 8), "float": ("float", 4), "double": ("double", 8)}
 SIGNED = {"i8": "int8_t", "i16": "int16_t", "i32": "int32_t"}
 MASK = {"i1": "1ULL", "i8": "0xFFULL", "i16": "0xFFFFULL", "i32": "0xFFFFFFFFULL"}
-PRE_WORDS = {"declare", "define", "internal", "hidden", "private", "linkonce_odr", "weak_odr", "extern_weak", "dso_local",
-             "protected", "local_unnamed_addr", "unnamed_addr", "noundef", "noalias", "nonnull", "zeroext", "signext", "swiftcc",
-             "swifttailcc", "available_externally", "external", "weak", "linkonce", "inreg"}
-RET_EXT = {"zeroext": "z", "signext": "s"}
 LIB_DIR = "usr/lib/swift"                                              # SDK .tbd stubs of the host Swift libraries
 # fixed conventions of the Swift ABI, as swiftc emits them (IR: value witnesses and Mi are C, Ma / Mr / fD are swiftcc)
 VWT_SIGS = {0: "c|ptr|ptr,ptr,ptr", 1: "c||ptr,ptr", 2: "c|ptr|ptr,ptr,ptr", 3: "c|ptr|ptr,ptr,ptr", 4: "c|ptr|ptr,ptr,ptr",
@@ -45,8 +42,6 @@ HOOKS = {"_swift_once": {1: "cfn"}, "_swift_allocObject": {0: "heapmd"}, "_swift
          "_swift_getKeyPath": {0: "keypath"}}
 BLOCK_MANGLING = "XB"                                                  # @convention(block) in a parameter type
 CFN_MANGLING = "XC"                                                    # @convention(c) in a parameter type
-ABI_SIGS = {"_swift_deletedMethodError": "swift||",                    # no parameters, never returns: every convention agrees
-            "_swift_getKeyPath": "c|ptr|ptr,ptr"}                       # runtime entry point (pattern, arguments) -> key path
 KIND_STRUCT, KIND_ENUM, KIND_CLASS = 17, 18, 16
 SWIFT_SECTS = ("__swift5_types", "__swift5_proto", "__swift5_protos")
 MASK64 = 2 ** 64 - 1
@@ -54,107 +49,11 @@ DATA_SUFFIX = re.compile(r"(N|Mn|Mp|Mc|MP|Mf|Mm|MV|Mo|TL|Tq|Tl|Tb|Tn|WP|WV|WC)$"
 DATA_PREFIXES = ("__swiftEmpty", "__swift_FORCE_LOAD_", "_swift_isaMask")
 S_ATTR_INSTRUCTIONS = 0x80000400
 ACCESSOR_REQS = {"Tb": "confaccess", "Tn": "confaccess", "Tl": "assocty"}   # base / associated conformance, associated type
-CORO_RE = re.compile(r"[vi][rM](?:TW|Tj)?$")                           # read / modify accessor of a var or subscript (yield-once)
 CORO_CONT = {"cc": "swift", "ret": [], "rx": "", "params": [{"t": "ptr", "a": "", "x": ""}, {"t": "i1", "a": "", "x": ""}]}   # CORE corocont
 
 ###############
-# signatures from LLVM IR
+# signature database
 ###############
-def split_top(s: str) -> list[str]:
-    """Comma-separated items at bracket depth 0 (brackets and commas inside a quoted LLVM name do not count)."""
-    out, depth, cur, quoted = [], 0, "", False
-    for ch in s:
-        quoted ^= ch == '"'                                            # LLVM escapes a quote inside a name as \22
-        if not quoted: depth += ch in "({[<"; depth -= ch in ")}]>"
-        if ch == "," and depth == 0 and not quoted: out.append(cur.strip()); cur = ""
-        else: cur += ch
-    return out + ([cur.strip()] if cur.strip() else [])
-
-def matching(s: str, i: int) -> int:
-    """Index of the parenthesis closing the one at s[i] (parentheses inside a quoted LLVM name do not count)."""
-    depth, quoted = 0, False
-    for j in range(i, len(s)):
-        quoted ^= s[j] == '"'
-        if quoted: continue
-        depth += s[j] == "("; depth -= s[j] == ")"
-        if depth == 0: return j
-    raise ValueError("unbalanced: " + s[:120])
-
-def named_types(ll: str) -> dict[str, str]:
-    return dict(re.findall(r'^(%[\w.$"<>]+) = type (\{.*\})$', ll, re.M))
-
-def ret_types(t: str, named: dict[str, str]) -> list[str] | None:
-    """IR return type -> scalar list ([] for void), None when not expressible."""
-    t = named.get(t, t).strip()
-    if t == "void": return []
-    if t.startswith("{"):
-        parts = [p.strip() for p in split_top(t.strip("{} "))]
-        return parts if all(p in SCALARS for p in parts) else None
-    return [t] if t in SCALARS else None
-
-def param_of(p: str) -> dict | None:
-    t = p.split()[0]
-    if t not in SCALARS: return None
-    a = "sret" if "sret(" in p else "self" if "swiftself" in p else "error" if "swifterror" in p else "async" if "swiftasync" in p else ""
-    return {"t": t, "a": a, "x": "s" if " signext" in " " + p else "z" if " zeroext" in " " + p else ""}
-
-def ir_functions(ll: str) -> dict[str, dict]:
-    """'_symbol' -> {cc, ret, rx, params} for every declare / define whose types are all scalars."""
-    named, out = named_types(ll), {}
-    for ln in ll.splitlines():
-        if not ln.startswith(("declare ", "define ")): continue
-        at = ln.find(" @")
-        m = re.match(r'@"([^"]+)"\(|@([\w$.]+)\(', ln[at + 1:])
-        if not m: continue
-        name = m.group(1) or m.group(2)
-        if name.startswith("llvm."): continue
-        lp = at + 1 + m.end() - 1
-        params = [param_of(p) for p in split_top(ln[lp + 1:matching(ln, lp)])]
-        pre = ln[:at]
-        brace = pre.find("{")
-        rt = pre[brace:pre.rfind("}") + 1] if brace >= 0 else next((w for w in reversed(pre.split()) if w not in PRE_WORDS and not w.startswith(("dereferenceable", "range(", "align"))), "")
-        ret = ret_types(rt, named)
-        if ret is None or any(p is None for p in params) or "..." in ln[lp:matching(ln, lp)]: continue
-        rx = next((RET_EXT[w] for w in pre.split() if w in RET_EXT), "")
-        out["_" + name] = {"cc": "swift" if " swiftcc " in " " + pre + " " else "c", "ret": ret, "rx": rx, "params": params}
-        if CORO_RE.search(name) and ret[:1] == ["ptr"] and params[:1] and params[0]["t"] == "ptr":
-            out["_" + name]["coro"] = True                            # yield-once ramp: buffer in, (continuation, yielded...) out
-    return out
-
-def witness_pairs(ll: str) -> dict[str, str]:
-    """Requirement method descriptor ('_$s...Tq') -> witness thunk ('_$s...TW') from every conformance descriptor (Mc)."""
-    out = {}
-    for ln in ll.splitlines():
-        if not re.match(r'^@"\$s[^"]*Mc" = ', ln): continue
-        refs = re.findall(r'ptrtoint \(ptr @"(?:got\.)?(\$s[^"]+)"', ln)
-        for i, r in enumerate(refs):
-            if r.endswith("Tq"):
-                tw = next((x for x in refs[i + 1:i + 2] if x.endswith("TW")), None)
-                if tw: out["_" + r] = "_" + tw
-    return out
-
-def swiftc_flags(src: str) -> list[str]:
-    """Extra swiftc flags named on a source's first line ('// swiftc: ...')."""
-    first = open(src).readline()
-    return first.split("swiftc:", 1)[1].split() if "swiftc:" in first else []
-
-def closure_args(ll: str, funcs: dict) -> dict[str, dict[int, dict]]:
-    """Import -> {IR parameter index: signature of the function passed there} from every call whose argument is a function of this module (a closure, thunk or partial-application forwarder): how the host will call it back. A Swift function value always carries its context in the self register, so a signature without one gets it appended."""
-    defined = set(re.findall(r'^define [^@]*@"?([\w$.]+)"?\(', ll, re.M))
-    out = {}
-    for ln in ll.splitlines():
-        m = re.search(r'\bcall [^@]*@"?([\w$.]+)"?\(', ln)
-        if not m or m.group(1) in defined or "_" + m.group(1) not in funcs: continue
-        lp = m.end() - 1
-        for i, a in enumerate(split_top(ln[lp + 1:matching(ln, lp)])):
-            r = re.search(r'ptr(?: [\w()]+)* @"?([\w$.]+)"?(?: to i64\))?$', a)
-            if not r or r.group(1) not in defined or "_" + r.group(1) not in funcs: continue
-            s = funcs["_" + r.group(1)]
-            if s["cc"] == "swift" and not any(p["a"] == "self" for p in s["params"]):
-                s = {**s, "params": s["params"] + [{"t": "ptr", "a": "self", "x": ""}]}
-            out.setdefault("_" + m.group(1), {})[i] = s
-    return out
-
 def emit_ir(src: str, arch: str, sdk: str) -> str:
     """swiftc -O -emit-ir for one source and arch (cached by content); IR text."""
     os.makedirs(IR_CACHE, exist_ok=True)
@@ -182,7 +81,10 @@ def build_sigdb(sources: list[str], sdk: str, out: str) -> dict:
     """Merged database {'funcs', 'witness', 'closures', 'conflicts'} over the sources (two sources disagreeing on a symbol: dropped)."""
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         per = list(pool.map(lambda s: source_sigs(s, sdk), sources))
-    funcs, wit, clo, conflicts = {}, {}, {}, sorted({b for _f, _w, _c, bad in per for b in bad})
+    funcs: dict[str, Any] = {}
+    wit: dict[str, Any] = {}
+    clo: dict[str, Any] = {}
+    conflicts = sorted({b for _f, _w, _c, bad in per for b in bad})
     for f, w, c, _b in per:
         for n, s in f.items():
             if funcs.setdefault(n, s) != s: conflicts.append(n)
@@ -220,7 +122,6 @@ def needed(images: list, names: list[str], db: dict) -> list[str]:
 
 def augment(images: list, names: list[str], sdk: str) -> list[str]:
     """gdyld hook, before any bridge is generated: derive the missing signatures from the SDK interfaces (gswift_iface), add them to DERIVED, witness rows for their requirements; report lines."""
-    import gswift_iface
     db = sigdb()
     want = needed(images, names, db)
     res = gswift_iface.derive(want, sdk) if want else {}
@@ -237,12 +138,6 @@ def augment(images: list, names: list[str], sdk: str) -> list[str]:
     miss = sorted(n for n, r in res.items() if not r[0])
     return ["swift-iface: %d signatures missing from the corpus, %d derived from the SDK interfaces, %d not derivable (stay loud): %s" % (
         len(want), len(got), len(miss), "; ".join("%s (%s)" % (n, res[n][1][:80]) for n in miss))]
-
-def parse_spec(spec: str) -> dict:
-    """'cc|ret,ret|t:attr,t' -> signature dict (the CORE / HOOKS shorthand)."""
-    cc, ret, ps = spec.split("|")
-    return {"cc": cc, "ret": [r for r in ret.split(",") if r], "rx": "",
-            "params": [{"t": p.split(":")[0], "a": (p.split(":") + [""])[1], "x": ""} for p in ps.split(",") if p]}
 
 def sig_key(sig: dict) -> str:
     return hashlib.sha1(json.dumps(sig, sort_keys=True).encode()).hexdigest()[:12]
@@ -306,7 +201,7 @@ def guest_value(p: dict, loc: tuple) -> str:
 
 def hooks_for(name: str, sig: dict, db: dict) -> dict[int, object]:
     """Parameter conversions of one import: closures seen passed at corpus call sites (their own signature), guest blocks in a @convention(block) API, a loud check on the other pointers of a @convention(c) API whose callbacks have no signature, and the fixed runtime ones (HOOKS) last."""
-    out = {int(i): {"swfn": s} for i, s in db.get("closures", {}).get(name, {}).items()}
+    out: dict[int, Any] = {int(i): {"swfn": s} for i, s in db.get("closures", {}).get(name, {}).items()}
     if BLOCK_MANGLING in name:
         out.update({i: "blk" for i, p in enumerate(sig["params"]) if p["t"] == "ptr" and not p["a"] and i not in out})
     if CFN_MANGLING in name and not any(isinstance(h, dict) and h["swfn"]["cc"] == "c" for h in out.values()):
@@ -406,7 +301,7 @@ def entry_code(sig: dict) -> str:
     erri = next((i for i, p in enumerate(sig["params"]) if p["a"] == "error"), None)
     lines = ([ret_struct(sig, rs)] if multi else []) + [
         "static %s %sswe_%s(%s) {" % (ret_ctype(sig, rs), cc_attr(sig), k, ", ".join(c_params(sig, True)) or "void"),
-        "  uint64_t g = cpop()->guest;", "  CPU nc; alignas(16) unsigned char tmp[16];",
+        "  uint64_t g = cpop()->guest;", "  CPU nc;" + (" alignas(16) unsigned char tmp[16];" if sret is None else ""),
         "  gd::enter_guest_w(nc, %s, g, [&](gd::Wr& w) { (void)w; %s });" % ("a%d" % sret if sret is not None else "(void*)tmp", " ".join(sets))]
     if erri is not None: lines.append("  *a%d = (void*)(uintptr_t)nc.X[21];" % erri)
     gx = gv = 0
@@ -479,7 +374,8 @@ def override_fixups(img: dict, t: int, kf: int, binds: dict, db: dict) -> tuple[
     # the host runtime copies override implementations into the vtable its own dispatch thunks call
     if kf & 0x8000: t += 8 + 8 * u32(img, t + 4)                        # VTableDescriptorHeader + MethodDescriptors
     if not kf & 0x4000: return [], []
-    rels, report = [], []
+    rels: list[tuple[int, Any, str]] = []
+    report: list[str] = []
     for k in range(u32(img, t)):
         e = t + 4 + 12 * k                                             # MethodOverrideDescriptor: class, method, impl
         v = i32(img, e + 4)
@@ -532,7 +428,8 @@ def conformance_fixups(img: dict, c: int, binds: dict, db: dict) -> tuple[list, 
     """(relative-field patches, report lines): resilient witnesses of host protocol method requirements, WT instantiator."""
     flags = u32(img, c + 12)
     p = c + 16 + (4 if flags & 0x40 else 0) + 12 * ((flags >> 8) & 0xFF)
-    rels, report = [], []
+    rels: list[tuple[int, Any, str]] = []
+    report: list[str] = []
     if flags & 0x10000:
         n = u32(img, p); p += 4
         for k in range(n):
@@ -567,7 +464,7 @@ def image_map(img: dict, db: dict) -> dict:
 ###############
 # swift_gen.hpp
 ###############
-def entry_ref(kind: object, sigs: dict) -> str:
+def entry_ref(kind: Any, sigs: dict) -> str:
     """C++ address of the entry for a patch kind: a CORE name, ('sig', signature) or ('loud', requirement)."""
     if isinstance(kind, tuple) and kind[0] == "sig":
         sigs[sig_key(kind[1])] = kind[1]; return "(const void*)&swe_%s" % sig_key(kind[1])

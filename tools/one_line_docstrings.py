@@ -18,6 +18,7 @@ def spans(src: str) -> list[tuple[int, int, int, str]]:
         if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) or not n.body: continue
         e = n.body[0]
         if not (isinstance(e, ast.Expr) and isinstance(e.value, ast.Constant) and isinstance(e.value.value, str)): continue
+        if e.end_lineno is None or e.end_col_offset is None: continue
         alone = not lines[e.lineno - 1][:e.col_offset].strip() and not lines[e.end_lineno - 1][e.end_col_offset:].strip()
         if e.end_lineno > e.lineno and alone: out.append((e.lineno, e.end_lineno, e.col_offset, " ".join(e.value.value.split())))
     return out

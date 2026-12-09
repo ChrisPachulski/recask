@@ -6,6 +6,7 @@ mnemonic is in MNEMONICS. Library; proven by sbt/microtest.py cases_scalar."""
 ###############
 from __future__ import annotations
 import re, struct
+from typing import Any
 from capstone.arm64 import ARM64_OP_REG, ARM64_OP_IMM, ARM64_OP_FP
 from cgen import CC, reg_parts, rd, wr, mem_addr
 
@@ -117,7 +118,7 @@ static inline uint64_t s_cntpct(void){return (uint64_t)((unsigned __int128)mach_
 ###############
 # register access
 ###############
-def vreg(ins: object, o: object) -> tuple[str, int, int]:
+def vreg(ins: Any, o: Any) -> tuple[str, int, int]:
     """(kind, idx, width) of a scalar FP register operand; only s and d are lifted."""
     k, i, w = reg_parts(ins.reg_name(o.reg))
     if k not in ("s", "d"): raise NotImplementedError("scalar fp reg " + ins.reg_name(o.reg))
@@ -132,7 +133,7 @@ def vput(idx: int, w: int, val: str) -> str:
     cast = {16: "(uint64_t)(uint16_t)", 32: "(uint64_t)(uint32_t)"}.get(w, "(uint64_t)")
     return "c->V[%d].u64[0]=%s(%s); c->V[%d].u64[1]=0;" % (idx, cast, val, idx)
 
-def ireg(ins: object, o: object) -> tuple[str, int, int]:
+def ireg(ins: Any, o: Any) -> tuple[str, int, int]:
     """(kind, idx, width) of an integer register operand."""
     return reg_parts(ins.reg_name(o.reg))
 
@@ -143,7 +144,7 @@ def set_nzcv(nzcv: int) -> str:
 ###############
 # integer families
 ###############
-def lift_ccmp(ins: object, m: str, ops: list) -> str:
+def lift_ccmp(ins: Any, m: str, ops: list) -> str:
     """ccmp/ccmn reg|imm: flags of Rn-op2 (or Rn+op2) when cond holds, else the #nzcv immediate."""
     k, i, w = ireg(ins, ops[0])
     mask = (1 << w) - 1
@@ -153,7 +154,7 @@ def lift_ccmp(ins: object, m: str, ops: list) -> str:
     return ("if %s { flags_add(c, %d, (uint64_t)(%s) & 0x%xULL, %s & 0x%xULL, %s); } else { %s }"
             % (CC[ins.cc], w, rd(k, i, w), mask, bb, mask, ci, set_nzcv(ops[2].imm)))
 
-def lift_ngc(ins: object, m: str, ops: list) -> str:
+def lift_ngc(ins: Any, m: str, ops: list) -> str:
     """ngc/ngcs: Rd = ~Rm + C (sbc from zero), flags for ngcs."""
     dk, di, w = ireg(ins, ops[0]); sk, si, _ = ireg(ins, ops[1])
     mask = (1 << w) - 1
@@ -162,7 +163,7 @@ def lift_ngc(ins: object, m: str, ops: list) -> str:
     out.append(wr(dk, di, w, "_r") + " }")
     return " ".join(out)
 
-def lift_mnegl(ins: object, m: str, ops: list) -> str:
+def lift_mnegl(ins: Any, m: str, ops: list) -> str:
     """smnegl/umnegl: Xd = -(ext(Wn) * ext(Wm))."""
     dk, di, _ = ireg(ins, ops[0]); ak, ai, _ = ireg(ins, ops[1]); bk, bi, _ = ireg(ins, ops[2])
     ct, st = ("int64_t", "int32_t") if m == "smnegl" else ("uint64_t", "uint32_t")
@@ -171,9 +172,11 @@ def lift_mnegl(ins: object, m: str, ops: list) -> str:
 ###############
 # atomics and ordering
 ###############
-def lift_lse(ins: object, m: str, ops: list) -> str:
+def lift_lse(ins: Any, m: str, ops: list) -> str:
     """LSE ld<op>/st<op>/swp/cas (signed and unsigned max/min too) in every order and width as host __atomic builtins on the guest address."""
-    op, order, size = LSE_RE.match(m).groups()
+    mm = LSE_RE.match(m)
+    assert mm is not None
+    op, order, size = mm.groups()
     order = order or ""
     w = {"b": 8, "h": 16}.get(size, ireg(ins, ops[0])[2])
     ct = "uint%d_t" % w
@@ -193,9 +196,11 @@ def lift_lse(ins: object, m: str, ops: list) -> str:
     tk, ti, _ = ireg(ins, ops[1])
     return "{ %s _o=%s; %s }" % (ct, call, wr(tk, ti, rw, "_o"))
 
-def lift_casp(ins: object, m: str, ops: list) -> str:
+def lift_casp(ins: Any, m: str, ops: list) -> str:
     """casp{,a,l,al} Xs,Xs+1,Xt,Xt+1,[Xn] (and the w-pair form): one 128/64-bit host compare-exchange; Xs pair gets the old value."""
-    order = CASP_RE.match(m).group(1) or ""
+    mm = CASP_RE.match(m)
+    assert mm is not None
+    order = mm.group(1) or ""
     (sk, si, w), (s2k, s2i, _), (tk, ti, _), (t2k, t2i, _) = [ireg(ins, o) for o in ops[:4]]
     ct, sh = ("unsigned __int128", 64) if w == 64 else ("uint64_t", 32)
     pair = lambda k1, i1, k2, i2: "((%s)(%s)<<%d|(%s)(%s))" % (ct, rd(k2, i2, w), sh, ct, rd(k1, i1, w))
@@ -204,12 +209,14 @@ def lift_casp(ins: object, m: str, ops: list) -> str:
             % (ct, pair(sk, si, s2k, s2i), pair(tk, ti, t2k, t2i), ct, addr, RMW_ORDER[order], CAS_FAIL[order],
                wr(sk, si, w, "(uint64_t)_e"), wr(s2k, s2i, w, "(uint64_t)(_e>>%d)" % sh)))
 
-def lift_excl(ins: object, m: str, ops: list) -> str:
+def lift_excl(ins: Any, m: str, ops: list) -> str:
     """Exclusives as QEMU models them: a load-exclusive (ld(a)xr*, ld(a)xp) records its address and value, the matching
     store-exclusive (st(l)xr*, st(l)xp) is a compare-exchange against that value at that address, status 0 when it held, 1
     otherwise (the guest's loop retries); clrex and every store-exclusive clear the monitor; acquire / release forms seq_cst."""
     if m == "clrex": return "s_xa=~0ULL;"
-    kind, order, _form, size = EXCL_RE.match(m).groups()
+    mm = EXCL_RE.match(m)
+    assert mm is not None
+    kind, order, _form, size = mm.groups()
     regs = [ireg(ins, o) for o in ops[:-1]]
     data = regs if kind == "ld" else regs[1:]
     w = {"b": 8, "h": 16}.get(size, data[0][2])
@@ -224,13 +231,13 @@ def lift_excl(ins: object, m: str, ops: list) -> str:
     return ("%s %s _e=(%s)s_xv, _n=%s; int _f=s_xa!=_a || !__atomic_compare_exchange_n((%s*)_a, &_e, _n, 0, %s, __ATOMIC_RELAXED); s_xa=~0ULL; %s }"
             % (head, ct, ct, new, ct, mo, wr(sk, si, 32, "(uint64_t)_f")))
 
-def lift_crc(ins: object, m: str, ops: list) -> str:
+def lift_crc(ins: Any, m: str, ops: list) -> str:
     """crc32{b,h,w,x} / crc32c{b,h,w,x}: reflected CRC update of Wn by the low bytes of Rm, no pre/post inversion."""
     poly, nb = CRC[m]
     dk, di, _ = ireg(ins, ops[0]); ak, ai, _ = ireg(ins, ops[1]); bk, bi, bw = ireg(ins, ops[2])
     return wr(dk, di, 32, "s_crc(%s, (uint%d_t)%s, %d, 0x%xu)" % (rd(ak, ai, 32), 8 * nb, rd(bk, bi, bw), nb, poly))
 
-def lift_sysreg(ins: object, m: str, ops: list) -> str:
+def lift_sysreg(ins: Any, m: str, ops: list) -> str:
     """mrs/msr nzcv, mrs rndr/rndrrs (RDRAND; NZCV 0100 on failure), mrs cntpct_el0/cntvct_el0 (24 MHz ticks)."""
     regs, name = [ireg(ins, o) for o in ops if o.type == ARM64_OP_REG], ins.op_str.replace(" ", "").split(",")[1 if m == "mrs" else 0]
     k, i, _ = regs[0]
@@ -241,9 +248,11 @@ def lift_sysreg(ins: object, m: str, ops: list) -> str:
     if name in ("cntpct_el0", "cntvct_el0") and m == "mrs": return wr(k, i, 64, "s_cntpct()")
     raise NotImplementedError("sysreg %s %s" % (m, name))
 
-def lift_ordered(ins: object, m: str, ops: list) -> str:
+def lift_ordered(ins: Any, m: str, ops: list) -> str:
     """ldar*/stlr* as seq_cst (ARM RCsc), ldapr*/ldapur* as acquire (RCpc), stlur* as stlr*; w/b/h loads zero-extend."""
-    op, size = ORD_RE.match(m).groups()
+    mm = ORD_RE.match(m)
+    assert mm is not None
+    op, size = mm.groups()
     k, i, rw = ireg(ins, ops[0])
     w = {"b": 8, "h": 16}.get(size, rw)
     ct = "uint%d_t" % w
@@ -256,7 +265,7 @@ def lift_ordered(ins: object, m: str, ops: list) -> str:
 ###############
 # scalar floating point
 ###############
-def lift_fmov(ins: object, ops: list) -> str:
+def lift_fmov(ins: Any, ops: list) -> str:
     """Every scalar fmov: fpr<-fpr, fpr<-#imm, fpr<-gpr (incl. zr), gpr<-fpr, FP16 included; upper V bits zeroed."""
     dk, di, dw = reg_parts(ins.reg_name(ops[0].reg))
     if ops[1].type == ARM64_OP_FP:
@@ -274,7 +283,7 @@ def lift_fmov(ins: object, ops: list) -> str:
     if dk in ("x", "zr") and sk in ("s", "d"): return wr(dk, di, dw, vget(si, sw))
     raise NotImplementedError("fmov %s<-%s" % (dk, sk))
 
-def lift_fcmp_cond(ins: object, ops: list) -> str:
+def lift_fcmp_cond(ins: Any, ops: list) -> str:
     """fccmp/fccmpe: IEEE compare flags when cond holds, else the #nzcv immediate."""
     _, ai, w = vreg(ins, ops[0]); _, bi, bw = vreg(ins, ops[1])
     if bw != w: raise NotImplementedError("fccmp mixed widths")
@@ -282,7 +291,7 @@ def lift_fcmp_cond(ins: object, ops: list) -> str:
     return ("if %s { double _x=%s,_y=%s; c->NF=(_x<_y); c->ZF=(_x==_y); c->CF=(_x>=_y||_x!=_x||_y!=_y); "
             "c->VF=(_x!=_x||_y!=_y); } else { %s }" % (CC[ins.cc], a, b, set_nzcv(ops[2].imm)))
 
-def lift_fp_toint(ins: object, m: str, ops: list) -> str:
+def lift_fp_toint(ins: Any, m: str, ops: list) -> str:
     """fcvt{a,m,n,p,z}{s,u}: scale by 2^fbits, round, saturate to the integer width, NaN -> 0."""
     dk, di, dw = ireg(ins, ops[0])
     _, si, sw = vreg(ins, ops[1])
@@ -293,7 +302,7 @@ def lift_fp_toint(ins: object, m: str, ops: list) -> str:
     if dk not in ("x", "zr"): raise NotImplementedError(m + " to " + dk)
     return wr(dk, di, dw, val)
 
-def lift_fcvt_half(ins: object, ops: list) -> str:
+def lift_fcvt_half(ins: Any, ops: list) -> str:
     """fcvt between h and s/d: widening is exact (NaNs quieted), narrowing rounds to nearest even in one step."""
     (dk, di, dw), (sk, si, sw) = [reg_parts(ins.reg_name(o.reg)) for o in ops[:2]]
     src = "c->V[%d].u%d[0]" % (si, sw)
@@ -303,7 +312,7 @@ def lift_fcvt_half(ins: object, ops: list) -> str:
     if dk != "h" or sk not in ("s", "d"): raise NotImplementedError("fcvt %s<-%s" % (dk, sk))
     return "c->V[%d].u64[0]=(uint64_t)%s; c->V[%d].u64[1]=0;" % (di, val, di)
 
-def lift_fp(ins: object, m: str, ops: list) -> str:
+def lift_fp(ins: Any, m: str, ops: list) -> str:
     """Scalar s/d arithmetic: unary, binary, fused multiply-add, fcvt, fcsel; ARM NaN rules via s_ helpers."""
     if m == "fcvt" and "h" in {reg_parts(ins.reg_name(o.reg))[0] for o in ops[:2]}: return lift_fcvt_half(ins, ops)
     _, di, dw = vreg(ins, ops[0])
@@ -336,7 +345,7 @@ def lift_fp(ins: object, m: str, ops: list) -> str:
 ###############
 # lifting
 ###############
-def lift_scalar(ins: object, m: str, ops: list) -> str:
+def lift_scalar(ins: Any, m: str, ops: list) -> str:
     """C statements for one claimed scalar instruction."""
     if m == "brk": return "__builtin_trap();"
     if m in ("ccmp", "ccmn"): return lift_ccmp(ins, m, ops)

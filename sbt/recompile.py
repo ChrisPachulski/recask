@@ -8,10 +8,10 @@ Pure functions; proven by sbt/microtest.py (differential vs Unicorn) and the gdy
 ###############
 from __future__ import annotations
 import collections, functools, re, struct
-from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+from typing import Any
 from capstone.arm64 import (ARM64_OP_REG, ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_FP, ARM64_EXT_SXTW, ARM64_EXT_UXTW,
-                            ARM64_SFT_LSL, ARM64_SFT_LSR, ARM64_SFT_ASR, ARM64_SFT_ROR)
-from cgen import (CC, SFT, SIMD, reg_parts, rd, wr, op_imm, shifted_reg, has_vector, mem_addr,
+                            ARM64_SFT_LSL)
+from cgen import (CC, SIMD, reg_parts, rd, wr, shifted_reg, has_vector, mem_addr,
                   simd_load, simd_store)
 import lift_scalar
 import lift_neon
@@ -45,7 +45,7 @@ LOCAL_WRITE = re.compile(r"(?:&|\+\+|--)\s*(gr_(?:[xv]\d+|sp|nf|zf|cf|vf))\b|\b(
 SPILL, RELOAD, TAIL = "GD_SPILL ", " GD_RELOAD", "GD_TAIL;"            # markers lift_function expands per function
 LOCAL_BIT = {**{"gr_x%d" % i: i for i in range(31)}, "gr_sp": 31, "gr_nf": 32, "gr_zf": 33, "gr_cf": 34, "gr_vf": 35,
              **{"gr_v%d" % i: 36 + i for i in range(32)}}             # bit of each local in a dirty mask
-LOCAL_AT = sorted(LOCAL_BIT, key=LOCAL_BIT.get)
+LOCAL_AT = sorted(LOCAL_BIT, key=lambda k: LOCAL_BIT[k])
 FLAG_BIT0 = LOCAL_BIT["gr_nf"]                                         # nf zf cf vf are 4 consecutive bits
 REG_BITS = ((1 << len(LOCAL_AT)) - 1) & ~(15 << FLAG_BIT0)             # every local but the four flags (their stores have guards)
 NZCV_BITS = 15 << FLAG_BIT0
@@ -177,7 +177,7 @@ STORES = {"str": "uint", "strb": "uint8_t", "strh": "uint16_t",
 ###############
 # per-instruction lifting
 ###############
-def lift(ins: object, fstarts: set, calls: set) -> str:
+def lift(ins: Any, fstarts: set, calls: set) -> str:
     """Return C statements for one instruction (no label). May raise NotImplementedError."""
     m = ins.mnemonic
     base_m = m.split(".")[0]
@@ -257,7 +257,7 @@ def lift(ins: object, fstarts: set, calls: set) -> str:
 
     raise NotImplementedError(base_m)
 
-def lift_addsub(ins: object, m: str, ops: list, R: object) -> str:
+def lift_addsub(ins: Any, m: str, ops: list, R: Any) -> str:
     setf = m in ("adds", "subs", "cmp", "cmn", "adcs", "sbcs", "negs")
     is_sub = m in ("sub", "subs", "cmp", "neg", "negs", "sbc", "sbcs")
     cmp = m in ("cmp", "cmn")
@@ -278,7 +278,6 @@ def lift_addsub(ins: object, m: str, ops: list, R: object) -> str:
         cin = "1" if m in ("sub", "subs", "cmp", "neg", "negs") else cin
     else:
         bb = "(uint64_t)(%s)" % b
-    res = "(%s + %s + %s)" % ("(uint64_t)(%s)" % a, bb, cin)
     mask = (1 << dw) - 1
     out = []
     out.append("{ uint64_t _a=(uint64_t)(%s), _b=%s, _ci=%s;" % (a, bb, cin))
@@ -292,7 +291,7 @@ def lift_addsub(ins: object, m: str, ops: list, R: object) -> str:
     out.append("}")
     return "\n".join(out)
 
-def operand_val(ins: object, o: object, w: int) -> str:
+def operand_val(ins: Any, o: Any, w: int) -> str:
     if o.type == ARM64_OP_IMM:
         v = o.imm
         if o.shift.type == ARM64_SFT_LSL and o.shift.value: v = v << o.shift.value
@@ -308,7 +307,7 @@ def operand_val(ins: object, o: object, w: int) -> str:
         return v
     return shifted_reg(ins, o, w)
 
-def lift_logic(ins: object, m: str, ops: list, R: object) -> str:
+def lift_logic(ins: Any, m: str, ops: list, R: Any) -> str:
     setf = m in ("ands", "tst", "bics")
     tst = m == "tst"
     if tst:
@@ -337,7 +336,7 @@ def lift_logic(ins: object, m: str, ops: list, R: object) -> str:
     out.append("}")
     return "\n".join(out)
 
-def lift_shift(ins: object, m: str, ops: list, R: object) -> str:
+def lift_shift(ins: Any, m: str, ops: list, R: Any) -> str:
     dk, di, dw = R(0)
     ka, ia, _ = reg_parts(ins.reg_name(ops[1].reg)); a = rd(ka, ia, dw)
     base = m.rstrip("v")
@@ -352,7 +351,7 @@ def lift_shift(ins: object, m: str, ops: list, R: object) -> str:
     else: raise NotImplementedError(m)
     return wr(dk, di, dw, expr)
 
-def lift_bitfield(ins: object, m: str, ops: list, R: object) -> str:
+def lift_bitfield(ins: Any, m: str, ops: list, R: Any) -> str:
     dk, di, dw = R(0)
     ka, ia, _ = reg_parts(ins.reg_name(ops[1].reg)); a = rd(ka, ia, dw)
     if m in ("sxtb", "sxth", "sxtw", "uxtb", "uxth"):
@@ -381,7 +380,7 @@ def lift_bitfield(ins: object, m: str, ops: list, R: object) -> str:
         return lift_bfm(ins, m, ops, R, dk, di, dw, a)
     raise NotImplementedError(m)
 
-def lift_bfm(ins: object, m: str, ops: list, R: object, dk: str, di: int, dw: int, a: str) -> str:
+def lift_bfm(ins: Any, m: str, ops: list, R: Any, dk: str, di: int, dw: int, a: str) -> str:
     cur = rd(dk, di, dw)
     if m == "bfi":
         lsb = ops[2].imm; width = ops[3].imm
@@ -395,7 +394,7 @@ def lift_bfm(ins: object, m: str, ops: list, R: object, dk: str, di: int, dw: in
         return wr(dk, di, dw, "((%s & 0x%xULL) | %s)" % (cur, keep, field))
     raise NotImplementedError(m)
 
-def lift_muldiv(ins: object, m: str, ops: list, R: object) -> str:
+def lift_muldiv(ins: Any, m: str, ops: list, R: Any) -> str:
     dk, di, dw = R(0)
     if m in ("mul", "mneg"):
         ka, ia, _ = R(1); kb, ib, _ = R(2)
@@ -427,7 +426,7 @@ def lift_muldiv(ins: object, m: str, ops: list, R: object) -> str:
         return wr(dk, di, dw, "((int%d_t)(%s)==0 ? 0 : div_s%d((int%d_t)(%s),(int%d_t)(%s)))" % (dw, b, dw, dw, a, dw, b))
     raise NotImplementedError(m)
 
-def lift_csel(ins: object, m: str, ops: list, R: object) -> str:
+def lift_csel(ins: Any, m: str, ops: list, R: Any) -> str:
     dk, di, dw = R(0)
     cc = CC[ins.cc]
     if m in ("cset", "csetm"):
@@ -445,7 +444,7 @@ def lift_csel(ins: object, m: str, ops: list, R: object) -> str:
     else: raise NotImplementedError(m)
     return wr(dk, di, dw, "(%s ? (%s) : (%s))" % (cc, a, tb))
 
-def lift_bitops(ins: object, m: str, ops: list, R: object) -> str:
+def lift_bitops(ins: Any, m: str, ops: list, R: Any) -> str:
     dk, di, dw = R(0); ka, ia, _ = R(1); a = rd(ka, ia, dw)
     if m == "clz": return wr(dk, di, dw, "clz%d(%s)" % (dw, a))
     if m == "rbit": return wr(dk, di, dw, "rbit%d(%s)" % (dw, a))
@@ -455,7 +454,7 @@ def lift_bitops(ins: object, m: str, ops: list, R: object) -> str:
     if m == "cls": return wr(dk, di, dw, "cls%d(%s)" % (dw, a))
     raise NotImplementedError(m)
 
-def lift_load(ins: object, m: str, ops: list) -> str:
+def lift_load(ins: Any, m: str, ops: list) -> str:
     cty, sign = LOADS[m]
     dk, di, dw = reg_parts(ins.reg_name(ops[0].reg))
     post = ops[2].imm if len(ops) > 2 and ops[2].type == ARM64_OP_IMM else None
@@ -475,7 +474,7 @@ def lift_load(ins: object, m: str, ops: list) -> str:
     if postwb: out.append(postwb)
     return " ".join(out)
 
-def lift_store(ins: object, m: str, ops: list) -> str:
+def lift_store(ins: Any, m: str, ops: list) -> str:
     cty = STORES[m]
     sk, si, sw = reg_parts(ins.reg_name(ops[0].reg))
     post = ops[2].imm if len(ops) > 2 and ops[2].type == ARM64_OP_IMM else None
@@ -490,7 +489,7 @@ def lift_store(ins: object, m: str, ops: list) -> str:
     if postwb: out.append(postwb)
     return " ".join(out)
 
-def lift_pair(ins: object, m: str, ops: list) -> str:
+def lift_pair(ins: Any, m: str, ops: list) -> str:
     r1k, r1i, w = reg_parts(ins.reg_name(ops[0].reg))
     r2k, r2i, _ = reg_parts(ins.reg_name(ops[1].reg))
     memop = ops[2]
@@ -518,7 +517,7 @@ def lift_pair(ins: object, m: str, ops: list) -> str:
     out.append("}")
     return " ".join(out)
 
-def lift_fp(ins: object, m: str, ops: list, R: object) -> str:
+def lift_fp(ins: Any, m: str, ops: list, R: Any) -> str:
     """Minimal FP/NEON: the popcount idiom, zeroing, int<->float, basic float ALU."""
     if m == "movi":                                                    # scalar movi d<n>, #imm64 (byte-mask immediate)
         k, i, w = R(0)
@@ -562,7 +561,7 @@ def lift_fp(ins: object, m: str, ops: list, R: object) -> str:
         return ("{ double _x=%s,_y=%s; c->NF=(_x<_y); c->ZF=(_x==_y); c->CF=(_x>=_y||_x!=_x||_y!=_y); c->VF=(_x!=_x||_y!=_y); }" % (a, b))
     raise NotImplementedError("fp:" + m)
 
-def trap_kind(ins: object) -> str:
+def trap_kind(ins: Any) -> str:
     """'data', 'udf', 'sve' (SVE/SME: z/p/za registers anywhere in the operands, or SVE-only ops), 'sysreg' (mrs of an EL1 ID register) or '' for one instruction."""
     if ins.mnemonic == DATA_MNEMONIC: return "data"
     if ins.mnemonic == "udf": return "udf"
@@ -577,7 +576,7 @@ def xname(name: str) -> str:
     n = {"lr": "x30", "fp": "x29", "wsp": "sp", "wzr": "xzr"}.get(name, name)
     return "x" + n[1:] if n[:1] == "w" and n[1:].isdigit() else n
 
-def writes(ins: object) -> set:
+def writes(ins: Any) -> set:
     """Integer registers (canonical x names) one instruction writes; calls clobber x0-x18 and x30."""
     if ins.mnemonic in CALLS: return CALL_CLOBBER
     if ins.mnemonic == DATA_MNEMONIC: return set()                      # a skipdata word has no operands; reaching it traps
@@ -593,7 +592,7 @@ NAC = -1                                                               # reg_val
 def guest_edges(insns: list, at: dict, brs: dict) -> list[list[int]]:
     """Successor indexes per instruction as the guest runs: direct branches and the fall-through, a call returning to the
     next instruction; a br goes to its targets in brs (br address -> (kind, targets)) and else leaves the function."""
-    out = []
+    out: list[list[int]] = []
     for n, ins in enumerate(insns):
         m = ins.mnemonic
         if m == DATA_MNEMONIC: out.append([]); continue
@@ -624,12 +623,15 @@ def reg_values(insns: list, at: dict, roots: list, edges: list, reg: str, joins:
     """Forward constant propagation of one x register over guest_edges: per instruction index, its value where the
     instruction starts (None: no path reaches it, NAC: not one constant on every path). Roots hold an unknown value (the
     caller's, a landing pad's)."""
-    val, work = [None] * len(insns), []
+    val: list[int | None] = [None] * len(insns)
+    work: list[int] = []
     for r in roots:
         if r in at: val[at[r]] = NAC; work.append(at[r])
     while work:
         n = work.pop()
-        out = reg_after(insns, n, reg, val[n], joins)
+        vn = val[n]
+        assert vn is not None
+        out = reg_after(insns, n, reg, vn, joins)
         for t in edges[n]:
             v = out if val[t] is None else val[t] if val[t] == out else NAC
             if v != val[t]: val[t] = v; work.append(t)
@@ -669,7 +671,8 @@ def const_val(insns: list, k: int, reg: str, joins: set, depth: int = 0) -> int 
 def zero_upper(insns: list, k: int, reg: str, joins: set) -> bool:
     """True when reg's 64-bit value just before insns[k] has its upper 32 bits zero (last written as a w register)."""
     j = find_def(insns, k, reg, joins)
-    o = insns[j].operands if j is not None else []
+    if j is None: return False
+    o = insns[j].operands
     return bool(o) and o[0].type == ARM64_OP_REG and insns[j].reg_name(o[0].reg)[:1] == "w"
 
 def flag_setter(insns: list, j: int, stop: int, idx: str, joins: set) -> int | None:
@@ -736,7 +739,7 @@ def table_bound(insns: list, k: int, idx: str, wide: bool, joins: set) -> int | 
             return None
     return None
 
-def jump_table(insns: list, j: int, lo: int, hi: int, read: object, joins: set, hoist: dict | None = None) -> list | None:
+def jump_table(insns: list, j: int, lo: int, hi: int, read: Any, joins: set, hoist: dict | None = None) -> list | None:
     """Targets of `add T, B, E{lsl|sxtw #s}` fed by a bounded ld{r,rb,rh,rsb,rsh,rsw} E,[tab, idx]; None if not that idiom.
     hoist (reach's state): B or tab may be a register set before a join (a table base kept across a loop); its value comes
     from hoisted and goes into hoist["uses"], which reach checks against the final CFG."""
@@ -772,7 +775,7 @@ def jump_table(insns: list, j: int, lo: int, hi: int, read: object, joins: set, 
     if hoist is not None: hoist["uses"] += pend
     return tg
 
-def label_table(insns: list, j: int, lo: int, hi: int, read: object, joins: set, hoist: dict | None = None) -> list | None:
+def label_table(insns: list, j: int, lo: int, hi: int, read: Any, joins: set, hoist: dict | None = None) -> list | None:
     """Targets of a computed goto's `ldr T, [tab, idx{, uxtw} #3]` (labels as values: a table of absolute code addresses),
     one per entry as read(tab, n * 8, True) gives them (relocated by the image's rebases; it stops at the table's own object,
     which may be shorter than the bound: Lua masks its opcode to 7 bits over 83 entries); None if not that idiom, the base
@@ -794,7 +797,7 @@ def label_table(insns: list, j: int, lo: int, hi: int, read: object, joins: set,
     if hoist is not None: hoist["uses"] += pend
     return tg
 
-def label_word(insns: list, j: int, lo: int, hi: int, read: object, joins: set) -> int | None:
+def label_word(insns: list, j: int, lo: int, hi: int, read: Any, joins: set) -> int | None:
     """The word of this function [lo, hi) that `ldr T, [B, #off]` at insns[j] loads when B is a constant and the word a
     relocated code address that cannot change (read(a, 8, True): one entry of a label table clang folded the index of),
     else None."""
@@ -820,7 +823,7 @@ def table_load(insns: list, k: int, joins: set) -> int | None:
         return jl if jl is not None and insns[jl].mnemonic in TABLE_LOADS else None
     return None
 
-def br_kind(insns: list, k: int, lo: int, hi: int, read: object, joins: set, hoist: dict | None = None) -> tuple[str, list]:
+def br_kind(insns: list, k: int, lo: int, hi: int, read: Any, joins: set, hoist: dict | None = None) -> tuple[str, list]:
     """Classify the br at insns[k]: ('table'|'const', in-function targets), ('label'|'lword', the targets of a label table or
     of one word of it, as linked: lift_function_x checks them at run time), ('tail', []) constant target outside the function, ('pointer', []) a code pointer from an argument, call or memory, ('undecoded', []) anything else."""
     reg = xname(insns[k].reg_name(insns[k].operands[0].reg))
@@ -847,7 +850,7 @@ def br_kind(insns: list, k: int, lo: int, hi: int, read: object, joins: set, hoi
         return ("table", tg) if tg is not None else ("undecoded", [])
     return ("undecoded", [])
 
-def walk(insns: list, at: dict, roots: list, read: object, joins: set, hoist: dict | None = None, held: list | None = None) -> tuple[set, dict]:
+def walk(insns: list, at: dict, roots: list, read: Any, joins: set, hoist: dict | None = None, held: list | None = None) -> tuple[set, dict]:
     """One recursive-descent pass from roots -> (reached addresses, br address -> br_kind) under the given joins (hoist: jump_table's); held: the code pointers into the function a label table's word may be rewritten to, appended to a 'label' / 'lword' br's targets."""
     lo, hi = insns[0].address, insns[-1].address + insns[-1].size
     seen, brs, work = set(), {}, [a for a in roots if a in at]
@@ -869,12 +872,12 @@ def walk(insns: list, at: dict, roots: list, read: object, joins: set, hoist: di
             n += 1
     return seen, brs
 
-def reach(insns: list, roots: list, read: object = None, inside: bool = True, refs: list | None = None) -> tuple[set, dict, bool]:
+def reach(insns: list, roots: list, read: Any = None, inside: bool = True, refs: list | None = None) -> tuple[set, dict, bool]:
     """Recursive descent over one function -> (reached addresses, br address -> (kind, targets), fallback). Joins are every direct-branch target, root and decoded br target, grown to a fixed point. Fallback: an undecoded br (or a 'pointer' br while `inside`, i.e. some pointer into this function's interior may exist) may land anywhere, so every decoded word counts as reached and the br switch lists them all. A label table's words (br_kind 'label' / 'lword') may be rewritten (mprotect): its br also reaches each exact code pointer into the function among refs (gdyld pointer_refs ranges that meet it: rebase and adr targets; walk). lift_function_x checks the word at run time, so any other value (only an escaping adrp page reaches it, or misaligned) goes to dispatch, which stops loudly."""
     at = {ins.address: n for n, ins in enumerate(insns)}
     held = sorted({l for l, h in refs or [] if h - l == 1 and l in at})  # exact code pointers a label word may be rewritten to
     joins = jump_edges(insns) | set(roots)                               # every edge, reached or not: a superset is conservative
-    brs = {}
+    brs: dict[int, tuple[str, list[int]]] = {}
     for _round in range(len(insns) + 1):
         hoist = {"insns": insns, "at": at, "roots": roots, "brs": brs, "joins": joins, "vals": {}, "uses": []}   # optimistic: last round's CFG
         seen, brs = walk(insns, at, roots, read, joins, hoist, held)
@@ -950,7 +953,7 @@ def local_type(name: str) -> str:
     k = name[3:]
     return "uint64_t" if k == "sp" or k[0] == "x" else "V128" if k[1:].isdigit() else "uint32_t"
 
-def mask_of(names: object) -> int:
+def mask_of(names: Any) -> int:
     """Dirty-mask bits of gr_ local names."""
     m = 0
     for n in names: m |= 1 << LOCAL_BIT[n]
@@ -972,12 +975,13 @@ def flag_facts(parts: list[tuple[int, str]], edges: list, entries: list[int], in
     """Where the NZCV values this function's flag sinks see come from (flag_origins: 'E' its entry, ('N', address) a resume or extra entry, ('S', target) the return of a bl to an import stub (or extern), 'I' an indirect call's, an int: that direct callee's return, ('B', origin) that origin carried through an undecoded br's edges to every word (blind); values it sets itself are not listed): 'local' at its own flag reads, 'ret' at its returns, 'sites' {callee: origins} at each direct call or tail call, plus 'tails' direct tail-call targets, 'stails' stub (or extern) tail-call targets and 'itail' an indirect tail exit. gdyld.flag_plan closes these over the image: a return matters when a caller needs the callee's flags, a call site when the callee reads flags at entry."""
     inn = flag_origins(edges, entries, insns, fstarts, blind)
     addrs = {i.address for i in insns}
-    out = {"local": set(), "ret": set(), "sites": {}, "tails": set(), "stails": set(), "itail": False}
+    out: dict[str, Any] = {"local": set(), "ret": set(), "sites": {}, "tails": set(), "stails": set(), "itail": False}
     last = max((n for n, (succ, _c) in enumerate(edges) if inn[n] is not None), default=-1)
     for n, t in parts:
         o = inn[n] if n >= 0 and inn[n] is not None else frozenset()
         if n < 0 and "GD_SPILLR" in t and last >= 0 and insns[last].mnemonic not in NO_FALL:
-            out["ret"] |= flag_out(insns[last], inn[last], fstarts, edges[last][1])   # the last instruction falls into the closing return
+            il = inn[last]
+            if il is not None: out["ret"] |= flag_out(insns[last], il, fstarts, edges[last][1])   # the last instruction falls into the closing return
         if n < 0 or not o: continue
         if FLAG_READ.search(t): out["local"] |= o
         if "GD_SPILLR" in t: out["ret"] |= o
@@ -993,7 +997,7 @@ def flag_facts(parts: list[tuple[int, str]], edges: list, entries: list[int], in
         if m == "br": out["itail"] = True                              # a br may dispatch out of the function
     return {**out, "local": frozenset(out["local"]), "ret": frozenset(out["ret"])}
 
-def flag_out(ins: object, o: frozenset, fstarts: set, call: bool) -> frozenset:
+def flag_out(ins: Any, o: frozenset, fstarts: set, call: bool) -> frozenset:
     """Origins of NZCV after one instruction given those before it: a direct call's callee, ('S', target) after a bl to anything else (an import stub), 'I' after an indirect call, none after a full NZCV write (FLAG_KILL), else unchanged."""
     if call:
         t = ins.operands[0].imm if ins.mnemonic == "bl" and ins.operands and ins.operands[0].type == ARM64_OP_IMM else None
@@ -1002,14 +1006,16 @@ def flag_out(ins: object, o: frozenset, fstarts: set, call: bool) -> frozenset:
 
 def flag_origins(edges: list, entries: list[int], insns: list, fstarts: set, blind: frozenset = frozenset()) -> list[frozenset | None]:
     """Forward dataflow per instruction index: the origins (flag_facts) of the NZCV value where it starts ('E' the function start, ('N', address) a resume or extra entry point); None where no C path reaches it. The edges out of an instruction index in blind (an undecoded br's, to every word) tag each origin they carry ('B', origin), once."""
-    inn = [None] * len(edges)
-    work = []
+    inn: list[frozenset | None] = [None] * len(edges)
+    work: list[int] = []
     for k, e in enumerate(entries):
         inn[e] = (inn[e] or frozenset()) | frozenset(["E" if k == 0 else ("N", insns[e].address)]); work.append(e)
     while work:
         n = work.pop()
         succ, call = edges[n]
-        o = flag_out(insns[n], inn[n], fstarts, call)
+        in_n = inn[n]
+        assert in_n is not None
+        o = flag_out(insns[n], in_n, fstarts, call)
         if n in blind: o = frozenset(x if isinstance(x, tuple) and x[0] == "B" else ("B", x) for x in o)
         for s in succ:
             if inn[s] is None or not o <= inn[s]:
@@ -1020,7 +1026,7 @@ def flag_origins(edges: list, entries: list[int], insns: list, fstarts: set, bli
 def flow_edges(insns: list, reached: set, cases: set, shared: dict | None = None) -> list[tuple[list[int], bool]]:
     """Per instruction index, as the lifted C runs: (successor indices, True for a call after which every local equals the CPU struct again). A br reaches every case of the function's gd_ijump switch; one in shared (br index -> the br whose switch it uses) reaches only that br."""
     at = {i.address: n for n, i in enumerate(insns)}
-    out = []
+    out: list[tuple[list[int], bool]] = []
     for n, ins in enumerate(insns):
         m = ins.mnemonic
         if ins.address not in reached or m == DATA_MNEMONIC: out.append(([], False)); continue
@@ -1033,13 +1039,16 @@ def flow_edges(insns: list, reached: set, cases: set, shared: dict | None = None
 
 def dirty_in(edges: list, writes: list[int], entries: list[int], edge_clean: dict | None = None, keep: int = 0, after_call: int = 0) -> list[int | None]:
     """Forward dataflow: mask of the locals that may differ from the CPU struct where each instruction starts (None: no C path reaches it). Entries start clean; a call leaves everything clean (stored before, reloaded after) but keep, which it may neither store nor reload (localize abi: callee-saved registers); edge_clean[(n, s)]: locals a spill on the edge n -> s stores (loop_entry_spills)."""
-    din, work = [None] * len(edges), []
+    din: list[int | None] = [None] * len(edges)
+    work: list[int] = []
     for e in entries:
         if din[e] is None: din[e] = 0; work.append(e)
     while work:
         n = work.pop()
         succ, call = edges[n]
-        out = (din[n] | writes[n]) & keep | after_call if call else din[n] | writes[n]
+        dn = din[n]
+        assert dn is not None
+        out = (dn | writes[n]) & keep | after_call if call else dn | writes[n]
         for s in succ:
             o = out & ~edge_clean.get((n, s), 0) if edge_clean else out
             if din[s] is None or din[s] | o != din[s]:
@@ -1049,7 +1058,9 @@ def dirty_in(edges: list, writes: list[int], entries: list[int], edge_clean: dic
 
 def loop_entry_spills(edges: list, writes: list[int], din: list, texts: dict, insns: list) -> dict:
     """{(pred, head): mask} of the locals to store on each forward edge into a loop head whose index range holds a call: those dirty on the edge that no instruction in the range writes (a register set before the loop and only read in it would otherwise be stored at every call in every turn). Only edges a spill can be placed on: the head's own fallthrough, or a `goto L_<head>;` in the predecessor's text (texts: index -> its joined text)."""
-    last, preds, ncall = {}, {}, [0]                                   # head -> last back-edge source; head -> forward preds; calls before each index
+    last: dict[int, int] = {}
+    preds: dict[int, set[int]] = {}
+    ncall = [0]                                                        # head -> last back-edge source; head -> forward preds; calls before each index
     for n, (succ, call) in enumerate(edges):
         ncall.append(ncall[-1] + call)
         for s in succ:
@@ -1092,7 +1103,7 @@ def reg_names(mask: int) -> str:
 
 UNSEEN = object()                                                      # path_values: no path reaches it
 
-def path_values(succs: list, entries: list[int], rejoin: frozenset, calls: list[int], first: object, step: object) -> list:
+def path_values(succs: list, entries: list[int], rejoin: frozenset, calls: list[int], first: Any, step: Any) -> list:
     """Per instruction, the value (an sp or x29 offset) that every path from an entry gives it, else None (UNSEEN: none reaches
     it): first at the entry, step(i, v) past each instruction. An extra entry starts unknown, but one in rejoin (a landing pad,
     setjmp's second return) comes back as at the call it returns from, the one value every call has when they agree."""
@@ -1116,7 +1127,7 @@ def path_values(succs: list, entries: list[int], rejoin: frozenset, calls: list[
     vals, seen = run(bool(rejoin))
     return vals if not rejoin or len(seen) <= 1 else run(False)[0]     # a call only an extra entry reaches has another value
 
-def sp_after(ins: object, d: int | None) -> int | None:
+def sp_after(ins: Any, d: int | None) -> int | None:
     """sp's offset from its value at the function's entry after ins, from d before it (None: unknown): sub/add sp, sp, #imm and sp-based writeback are followed, any other write of sp loses it."""
     if d is None or "sp" not in writes(ins): return d
     ops, mem = ins.operands, [o for o in ins.operands if o.type == ARM64_OP_MEM]
@@ -1127,7 +1138,7 @@ def sp_after(ins: object, d: int | None) -> int | None:
         return d + (ops[-1].imm if ins.post_index else mem[0].mem.disp)
     return None
 
-def saved_by(ins: object, d: int | None) -> int:
+def saved_by(ins: Any, d: int | None) -> int:
     """Mask of the callee-saved registers ins stores below sp's entry value, a prologue save (d: sp_after's offset before ins)."""
     if d is None or ins.mnemonic not in SAVE_OPS: return 0
     mem = [o for o in ins.operands if o.type == ARM64_OP_MEM]
@@ -1138,15 +1149,19 @@ def saved_by(ins: object, d: int | None) -> int:
 
 def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], insns: list, fstarts: set,
               noret: frozenset = frozenset(), brt: dict | None = None, sites: dict | None = None, blind: frozenset = frozenset(),
-              rejoin: frozenset = frozenset()) -> tuple[dict, tuple]:
+              rejoin: frozenset = frozenset()) -> tuple[dict[int, int], tuple[Any, ...], dict[int, int]]:
     """({index of a direct call: mask of the ABI_NOT_OUT registers read after it}: the site reloads them all and the callee keeps every store at its returns, gdyld GDA_RET_<callee>; compiled code does this for an undefined value or a callee with its own convention, (reads, writes, calls, flat: no text sets x29, a frame record, and no branch lands inside the function but a closing br, the outliner's tail call through a register; the shape of a machine-outlined body), the unread prologue saves (saved_reads; none when a call is read past)): what gdyld abi_plan closes over the image's calls to tell which functions break the AAPCS64 register contract GD_ABI relies on, as machine-outlined bodies do: reads, the ABI_EXTRA registers live at the entry (read before written) or whose entry values a load takes back from their save slots (saved_reads); writes, the callee-saved registers written where no prologue save (saved_by, stored below the entry sp on every path there) came first; calls, [(sites[index], ABI_EXTRA registers that may still hold their entry values there and are not yet saved (owned), callee-saved registers saved on every path there)] per reached call or tail call site (sites: index -> ('d', callee) or ('g', GOT vmaddr)). Backward liveness over the lifted text (parts with locals): a read is a mention that is not an assignment (lift_neon's unused _d copy is none), a prologue save, or of a callee-saved register already saved on every path there (the function owns it; its reads past correlated branches the liveness cannot follow are its own), a text without `if (` kills what it assigns whole (a V register: all 16 bytes of its lanes), a call kills ABI_CLOBBER (what it reads is the callee's own entry check), a direct call into noret has no successor, and an exit or br keeps the results live (a br reaches its own decoded table's targets (brt: index -> target indices; else every case but the function start, a tail call that sets its own arguments), and an undecoded one (blind) has no successor here: a compiled jump table's targets read only what is defined at the br, never an entry value of ABI_EXTRA registers, and write callee-saved registers only after the prologue saves before it, while its edges to every word make every register look live and every save look skipped); a callee-saved register is not live at an exit, its value is not read there. Limits (tests/adv abi_brx, abi_psv): the call sites past an undecoded br are not in calls, so a callee breaking the contract there gives this function no RET or keep (the compiled jump tables found call only functions that keep it); and a read of a callee-saved register after its prologue save is not counted though it may still hold the entry value (a getter that saves x19 and returns it; compiled code reads a saved register only after writing it)."""
-    n, texts = len(edges), {}
+    n = len(edges)
+    texts: dict[int, str] = {}
     for i, t in parts:
         if i >= 0: texts[i] = texts.get(i, "") + t + "\n"
-    rd, kl, anyw, preds = [0] * n, [0] * n, [0] * n, [[] for _ in range(n)]
+    rd, kl, anyw = [0] * n, [0] * n, [0] * n
+    preds: list[list[int]] = [[] for _ in range(n)]
     for i, t in texts.items():
         if DEAD_DEST.search(t) and len(re.findall(r"\b_d\b", t)) == 1: t = DEAD_DEST.sub("", t)
-        occ, whole, lanes, cover = collections.Counter(LOCAL_NAME.findall(t)), collections.Counter(PLAIN_WRITE.findall(t)), collections.Counter(), {}
+        occ, whole = collections.Counter(LOCAL_NAME.findall(t)), collections.Counter(PLAIN_WRITE.findall(t))
+        lanes: collections.Counter[str] = collections.Counter()
+        cover: dict[str, set[int]] = {}
         for r, f, k in LANE_WRITE.findall(t):
             lanes[r] += 1
             if f[0] == "v": cover[r] = set(range(16))
@@ -1156,13 +1171,13 @@ def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], ins
         anyw[i] = mask_of(list(whole) + list(lanes))
     succs = [[] if i in blind or call and insns[i].mnemonic == "bl" and insns[i].operands[0].imm in noret else
              (brt[i] if brt and i in brt else [x for x in succ if x]) if insns[i].mnemonic == "br" else succ for i, (succ, call) in enumerate(edges)]
-    for i, (succ, call) in enumerate(edges):
+    for i, (_succ, call) in enumerate(edges):
         if call: kl[i] |= ABI_CLOBBER
         for s in succs[i]: preds[s].append(i)
     unseen, call_at = UNSEEN, [i for i, (_s, call) in enumerate(edges) if call]
     spd = path_values(succs, entries, rejoin, call_at, 0, lambda i, d: sp_after(insns[i], d))   # sp offsets
     sv = [0 if spd[i] is unseen else saved_by(insns[i], spd[i]) for i in range(n)]
-    def flow(vals: list, work: list, step: object, join: object) -> None:
+    def flow(vals: list, work: list, step: Any, join: Any) -> None:
         while work:
             i = work.pop(); o = step(i, vals[i])
             for s in succs[i]:
@@ -1170,15 +1185,17 @@ def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], ins
                 if v != vals[s]: vals[s] = v; work.append(s)
     save_step, entry_step = lambda i, v: v | sv[i], lambda i, v: v & ~kl[i]
     both, either = lambda a, b: a & b, lambda a, b: a | b
-    saved, entry = [None] * n, [None] * n                              # saved on every path; may still hold the entry value
+    saved: list[int | None] = [None] * n
+    entry: list[int | None] = [None] * n                               # saved on every path; may still hold the entry value
     saved[0], entry[0] = 0, (1 << len(LOCAL_AT)) - 1
     flow(saved, [0], save_step, both); flow(entry, [0], entry_step, either)
     at_calls = [i for i, (_s, call) in enumerate(edges) if call and saved[i] is not None]
     for e in entries[1:]:                                              # a resume point is re-entered past one of the calls
         s = functools.reduce(both, (save_step(i, saved[i]) for i in at_calls), ABI_CS)
         v = functools.reduce(either, (entry_step(i, entry[i]) for i in at_calls), 0)
-        saved[e] = s if saved[e] is None else saved[e] & s
-        entry[e] = v if entry[e] is None else entry[e] | v
+        se, ee = saved[e], entry[e]
+        saved[e] = s if se is None else se & s
+        entry[e] = v if ee is None else ee | v
     flow(saved, list(entries[1:]), save_step, both); flow(entry, list(entries[1:]), entry_step, either)
     raw = list(rd)
     for i in range(n): rd[i] &= ~sv[i] & ~(ABI_CS & (saved[i] or 0))   # a function that saved a register owns it
@@ -1191,26 +1208,27 @@ def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], ins
         v = rd[i] | out & ~kl[i]
         if v != live[i]: live[i] = v; work += preds[i]
     late = {}
-    for i, (succ, call) in enumerate(edges):
+    for i, (_succ, call) in enumerate(edges):
         if call and insns[i].mnemonic == "bl" and insns[i].operands[0].imm in fstarts:
             after = 0
             for s in succs[i]: after |= live[s]
             if after & ABI_NOT_OUT: late[i] = after & ABI_NOT_OUT
     wrote = 0
     for i in range(n):
-        if saved[i] is not None: wrote |= anyw[i] & ABI_CS & ~saved[i]
-    calls = [(r, entry[i] & ABI_EXTRA & ~saved[i], saved[i]) for i, r in sorted((sites or {}).items()) if saved[i] is not None]
+        si = saved[i]
+        if si is not None: wrote |= anyw[i] & ABI_CS & ~si
+    calls = [(r, (entry[i] or 0) & ABI_EXTRA & ~(saved[i] or 0), saved[i] or 0) for i, r in sorted((sites or {}).items()) if saved[i] is not None]
     unread, back = saved_reads(insns, succs, preds, entries, spd, sv, anyw, kl, raw, flow, rejoin, call_at)
     flat = not any(w >> LOCAL_BIT["gr_x29"] & 1 for w in anyw) and all(s == k + 1 for k, (succ, _c) in enumerate(edges) for s in succ if k + 1 < n or insns[k].mnemonic != "br")   # gdyld outlined_bodies
     return late, (live[0] & ABI_EXTRA | back, wrote, calls, flat), ({} if late else unread)
 
 def saved_reads(insns: list, succs: list, preds: list, entries: list[int], spd: list, sv: list, anyw: list, kl: list, raw: list,
-                flow: object, rejoin: frozenset = frozenset(), call_at: list | None = None) -> tuple[dict[int, int], int]:
+                flow: Any, rejoin: frozenset = frozenset(), call_at: list | None = None) -> tuple[dict[int, int], int]:
     """(unread, read) for abi_check's prologue saves, the stores of callee-saved registers that hold their entry values on every path there: read, the callee-saved registers whose entry value a load takes back from its save slot into a register then used (any but a callee-saved one, or one live after it: liveness over the unmasked reads `raw` and abi_check's kills `kl`, no callee-saved register live at an exit), which reads the caller's register the way an entry read does; unread ({index: registers}), the saves no such load reads, in a function with one entry. A load may read a slot when it is sp- or fp-based at an offset that overlaps the slot, or at an unknown one (x29 set from sp by add or mov keeps its offset), on a path where no store at a known offset covered the slot since the save; other bases point into objects, not save slots. Under the register contract callers keep these registers themselves, so an unread save only feeds the epilogue's restore, whose result is dead, and a guest unwinder (gdyld GD_CSE: none loaded): localize puts it under CSE_KEEP."""
     n, every = len(insns), (1 << len(LOCAL_AT)) - 1
-    must = [None] * n; must[0] = every                                 # holds the entry value on every path
+    must: list[int | None] = [None] * n; must[0] = every               # holds the entry value on every path
     flow(must, [0], lambda i, v: v & ~anyw[i], lambda a, b: a & b)
-    def span(ins: object, d: int) -> tuple[int, int, list]:
+    def span(ins: Any, d: int) -> tuple[int, int, list]:
         m = [o for o in ins.operands if o.type == ARM64_OP_MEM][0].mem
         regs = [ins.reg_name(o.reg) for o in ins.operands if o.type == ARM64_OP_REG]
         a = d + (0 if ins.post_index else m.disp)
@@ -1218,7 +1236,8 @@ def saved_reads(insns: list, succs: list, preds: list, entries: list[int], spd: 
         return a, a + sum(size or {"q": 16, "v": 16, "x": 8, "d": 8, "w": 4, "s": 4, "h": 2, "b": 1}.get(r[0], 16) for r in regs), regs
     slots = []                                                         # (save index, register bit, first byte, end) per saved register
     for i in range(n):
-        if not sv[i] or must[i] is None or not isinstance(spd[i], int) or sv[i] & ~must[i]: continue
+        mi = must[i]
+        if not sv[i] or mi is None or not isinstance(spd[i], int) or sv[i] & ~mi: continue
         a, _e, regs = span(insns[i], spd[i])
         if mask_of("gr_x" + r[1:] if r[0] == "x" else "gr_v" + r[1:] for r in regs if r[0] in "xd" and r[1:].isdigit()) != sv[i] or len(regs) != bin(sv[i]).count("1"):
             continue                                                   # a q register or a register outside the contract's saves
@@ -1232,7 +1251,7 @@ def saved_reads(insns: list, succs: list, preds: list, entries: list[int], spd: 
         return (spd[i] + (o[2].imm if len(o) == 3 else 0)) if ins.mnemonic in ("add", "mov") and len(o) in (2, 3) and o[1].type == ARM64_OP_REG \
             and ins.reg_name(o[1].reg) == "sp" and (len(o) == 2 or o[2].type == ARM64_OP_IMM and not o[2].shift.type) and isinstance(spd[i], int) else None
     fpd = path_values(succs, entries, rejoin, call_at or [], None, fp_step)   # x29 less the entry sp
-    def access(ins: object, j: int) -> tuple[int, int] | None | bool:
+    def access(ins: Any, j: int) -> tuple[int, int] | None | bool:
         """(first byte, end) of a stack access off sp or x29, None at an unknown offset, False for any other base."""
         mem = [o for o in ins.operands if o.type == ARM64_OP_MEM]
         base = ins.reg_name(mem[0].mem.base) if mem else ""
@@ -1243,11 +1262,11 @@ def saved_reads(insns: list, succs: list, preds: list, entries: list[int], spd: 
         return a, max(e, a + 1)
     gen, kill = [0] * n, [0] * n
     for j, ins in enumerate(insns):
-        if ins.mnemonic.startswith("st") and ins.mnemonic != DATA_MNEMONIC and (r := access(ins, j)):
+        if ins.mnemonic.startswith("st") and ins.mnemonic != DATA_MNEMONIC and isinstance(r := access(ins, j), tuple):
             for k, (i, _b, a, e) in enumerate(slots):
                 if i == j: gen[j] |= 1 << k
                 elif r[0] <= a and e <= r[1]: kill[j] |= 1 << k      # the whole slot overwritten
-    held = [None] * n; held[0] = 0                                     # slots that may still hold the entry value
+    held: list[int | None] = [None] * n; held[0] = 0                   # slots that may still hold the entry value
     for e in entries[1:]: held[e] = (1 << len(slots)) - 1
     flow(held, [0] + list(entries[1:]), lambda i, v: v & ~kill[i] | gen[i], lambda a, b: a | b)
     live, work = [0] * n, list(range(n))
@@ -1257,20 +1276,22 @@ def saved_reads(insns: list, succs: list, preds: list, entries: list[int], spd: 
         for s in succs[i]: out |= live[s]
         v = raw[i] | out & ~kl[i]
         if v != live[i]: live[i] = v; work += preds[i]
-    read, used = 0, set()
+    read = 0
+    used: set[int] = set()
     for j, ins in enumerate(insns):
-        if not ins.mnemonic.startswith("ld") or ins.mnemonic == DATA_MNEMONIC or not held[j] or (r := access(ins, j)) is False: continue
+        hj = held[j]
+        if not ins.mnemonic.startswith("ld") or ins.mnemonic == DATA_MNEMONIC or not hj or (r2 := access(ins, j)) is False: continue
         after = 0
         for s in succs[j]: after |= live[s]
         dest = anyw[j] & ~(1 << LOCAL_BIT["gr_sp"])
         if not (dest & ~ABI_CS or dest & after): continue
         for k, (i, b, a, e) in enumerate(slots):
-            if held[j] >> k & 1 and (r is None or a < r[1] and r[0] < e): read |= b; used.add(i)
+            if hj >> k & 1 and (r2 is None or (isinstance(r2, tuple) and a < r2[1] and r2[0] < e)): read |= b; used.add(i)
     return ({} if entries[1:] else {i: sv[i] for i, _b, _a, _e in slots if i not in used}), read
 
 def place_edge_spills(parts: list[tuple[int, str]], spills: dict, insns: list, split: bool = False, cond: str = "!GD_ABI") -> list[tuple[int, str]]:
     """parts with each loop_entry_spills store placed on its edge: inside the predecessor's `goto L_<head>;` and after its last part when it falls into the head (split: abi_split against ABI_IN, the rest under cond)."""
-    by_pred = {}
+    by_pred: dict[int, list[tuple[int, int]]] = {}
     for (p, h), m in spills.items(): by_pred.setdefault(p, []).append((h, m))
     last_part = {n: k for k, (n, _t) in enumerate(parts) if n >= 0}
     out = []
@@ -1297,7 +1318,8 @@ def localize(parts: list[tuple[int, str]], edges: list, entries: list[int], regs
     split = abi and len(entries) == 1
     assert not (split and rejoin), "a landing pad or setjmp return is an extra entry: its function is never split"
     parts = [(n, cs_keep(t, cse[n], insns[0].address) if split and n in cse else t) for n, t in lparts]
-    writes, every, texts = [0] * len(edges), 0, {}
+    writes, every = [0] * len(edges), 0
+    texts: dict[int, str] = {}
     for n, t in parts:
         w = mask_of(a or b for a, b in LOCAL_WRITE.findall(t))
         every |= w
@@ -1315,7 +1337,7 @@ def localize(parts: list[tuple[int, str]], edges: list, entries: list[int], regs
     cs = [n for n in names if split and ABI_CS >> LOCAL_BIT[n] & 1]
     def cs_of(n: int) -> str:                                          # a callee-saved register reloads only where its callee may leave it changed
         if not cs: return ""
-        if n not in (sites or {}): return "\n#if !GD_ABI\n%s\n#endif\n" % "".join("%s=%s; " % (r, field_of(r)) for r in cs)
+        if not sites or n not in sites: return "\n#if !GD_ABI\n%s\n#endif\n" % "".join("%s=%s; " % (r, field_of(r)) for r in cs)
         return "".join("\n#if !GD_ABI || (GDA_O_%x >> %d & 1)\n%s=%s;\n#endif\n" % (sites[n][1], CS_ORDER.index(LOCAL_BIT[r]), r, field_of(r)) for r in cs)
     reload_of = lambda n, sc: reload + ("\n#if !GD_ABI%s\n%s\n#endif\n" % (sc, rest) if rest else "") + cs_of(n)
     site = {i: " || defined(GDA_%s_%x)" % ("X" if r[0] == "d" else "G", r[1]) for i, r in (sites or {}).items()}   # its callee breaks the contract
@@ -1329,10 +1351,13 @@ def localize(parts: list[tuple[int, str]], edges: list, entries: list[int], regs
     body = []
     for n, t in parts:
         if "GD_SPILL" in t:
-            mask = every if n < 0 or din[n] is None else din[n] | writes[n]
-            t = SPILL_MARK.sub(lambda m: abi_split(mask, ABI_OUT if m.group(1) == "R" else ~ABI_CS if n in late else ABI_IN, flag_wrap(m.group(1) or "", start),
-                                                   split, (back if m.group(1) == "R" or TAIL in t else "!GD_ABI") + site.get(n, ""))
-                               + (exit_cs(mask) if m.group(1) == "R" or TAIL in t else ""), t)
+            dn = None if n < 0 else din[n]
+            mask = every if dn is None else dn | writes[n]
+            def _sub(m: re.Match[str], mask: int = mask, n: int = n, t: str = t) -> str:
+                return (abi_split(mask, ABI_OUT if m.group(1) == "R" else ~ABI_CS if n in late else ABI_IN, flag_wrap(m.group(1) or "", start),
+                                  split, (back if m.group(1) == "R" or TAIL in t else "!GD_ABI") + site.get(n, ""))
+                        + (exit_cs(mask) if m.group(1) == "R" or TAIL in t else ""))
+            t = SPILL_MARK.sub(_sub, t)
         body.append(t.replace(RELOAD, late_of(n) if n in late else reload_of(n, site.get(n, ""))).replace(TAIL, "return;") if "GD_" in t else t)
     return "\n".join(body), "".join("  %s %s=%s;\n" % (local_type(n), n, field_of(n)) for n in names), facts
 
@@ -1344,7 +1369,7 @@ def cs_keep(t: str, mask: int, start: int) -> str:
     at = {m.span() for m in hits}
     return CS_STORE.sub(lambda m: "\n#if %s\n%s\n#endif\n" % (keep, m.group(0)) if m.span() in at else m.group(0), t)
 
-def flag_capture(ins: object) -> tuple[str, int, str] | None:
+def flag_capture(ins: Any) -> tuple[str, int, str] | None:
     """(kind, width, C statements saving the setter's source operands into gf_a/gf_b or gf_fa/gf_fb before it runs) for a compare-like NZCV setter FUSED can rewrite readers of, else None."""
     k = FUSE_SETTER.get(ins.mnemonic)
     if k is None or has_vector(ins): return None
@@ -1405,7 +1430,8 @@ def nan_groups(body: list[tuple[int, str]], insns: list, joins: set) -> tuple[li
     """(body, V registers snapshotted) with each run of 2+ consecutive vector FP ops of one element width (lift_neon FAST: add, sub, mul, div, fmla, fmls; no other path enters after its first) checked once: the ops run without their per-op NaN check, then one test, at the run's width, of every V register the run wrote; a NaN lane there re-runs the whole run from a snapshot of those registers through the per-op exact path. Exact: these ops turn a NaN operand lane into a NaN result lane of the same width, so when no written register ends with a NaN lane, no value the run's final state depends on was NaN, and non-NaN IEEE results are the same on x86-64 and AArch64; NaNs in values the run overwrote are not architectural (FPSR is not modelled on either path). One width per run: a NaN read at the other width can be a finite number (its high word as a float, or two floats as a double), so the final test would miss it."""
     code = {n: k for k, (n, t) in enumerate(body) if n >= 0 and NAN_OP.match(t.strip()) and len(NAN_CHK.findall(t)) == 1}
     wid = {n: 64 if "_m=_r.vf64" in body[k][1] else 32 for n, k in code.items()}
-    runs, cur = [], []
+    runs: list[list[int]] = []
+    cur: list[int] = []
     for n in sorted(code):
         if cur and n == cur[-1] + 1 and code[n] == code[cur[-1]] + 2 and wid[n] == wid[cur[-1]] and insns[n].address not in joins:
             cur.append(n)
@@ -1414,7 +1440,7 @@ def nan_groups(body: list[tuple[int, str]], insns: list, joins: set) -> tuple[li
     out, saved = list(body), set()
     for run in (r for r in runs if len(r) > 1):
         texts = [body[code[n]][1].strip() for n in run]
-        dst = sorted({int(NAN_OP.match(t).group(1)) for t in texts})
+        dst = sorted({int(m.group(1)) for t in texts if (m := NAN_OP.match(t))})
         saved |= set(dst)
         fast = [NAN_CHK.sub("", t) for t in texts]
         vi, vf, vt, mm = ("gv4i", "gv4f", "vf32", "ps") if wid[run[0]] == 32 else ("gv2l", "gv2d", "vf64", "pd")
@@ -1426,13 +1452,13 @@ def nan_groups(body: list[tuple[int, str]], insns: list, joins: set) -> tuple[li
     return out, saved
 
 def lift_function(insns: list, fstarts: set, cname: str, resume: list | None = None,
-                  read: object = None, inside: bool = True, regs: bool = True, stubs: dict | None = None,
+                  read: Any = None, inside: bool = True, regs: bool = True, stubs: dict | None = None,
                   ic: bool = False, msg: dict | None = None, abi: bool = False, noret: frozenset = frozenset()) -> tuple[str, list, set, str]:
     """lift_function_x without the flag facts."""
     return lift_function_x(insns, fstarts, cname, resume, read, inside, regs, stubs, ic, msg, abi, noret)[:4]
 
 def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None = None,
-                    read: object = None, inside: bool = True, regs: bool = True, stubs: dict | None = None,
+                    read: Any = None, inside: bool = True, regs: bool = True, stubs: dict | None = None,
                     ic: bool = False, msg: dict | None = None, abi: bool = False,
                     noret: frozenset = frozenset(), refs: list | None = None, rejoin: frozenset = frozenset()) -> tuple[str, list, set, str, dict | None]:
     """Lift a whole function -> (c_source, unsupported_list, call_targets, kind, flag_facts: where NZCV values cross calls, returns and entries, None when unknown); with `resume` it takes int gd_entry. Only words reached from the entry and resume points are lifted; read(vmaddr, n) -> bytes decodes jump tables (read(vmaddr, n, True) -> relocated 8-byte words, label tables); inside=False is the caller's proof that no code pointer into this function's interior exists (see reach); regs keeps guest registers in C locals (localize); ic: indirect calls and calls/tail calls into import stubs (stubs: stub vmaddr -> GOT vmaddr) go through a per-site inline cache (GD_ICALL) instead of dispatch / extern_stub; msg (GOT vmaddr -> objc_msgSend family member, with ic): calls through those GOT words (import stubs, objc_msgSend$sel stubs' ldr/br) get a per-site send cache (GD_MSGSEND); abi: localize's (the AAPCS64 register contract; each direct, stub and GOT-loaded call or tail call is a localize site); noret: function starts that never return (abi_check); refs: the [lo, hi) ranges a code pointer may hold that meet this function (gdyld pointer_refs): a label table's word may be rewritten to one (see reach), so its exact ones are br targets and gd_ijump cases, and a label table's case goes to its label only while the word still holds it."""
@@ -1454,7 +1480,7 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
     jtab = {} if fallback else {jl: (pos[a], tg) for a, (kd, tg) in brs.items() if kd in ("table", "label")
                                  for jl in [table_load(insns, pos[a], joins)] if jl is not None}   # table load -> (its br, targets)
     jbr = {kb: tg for kb, tg in jtab.values()}
-    first = {}                                                         # a threaded interpreter's computed gotos: every handler's br over one table
+    first: dict[tuple[tuple[int, ...], str], int] = {}                  # a threaded interpreter's computed gotos: every handler's br over one table
     for kb in sorted(jbr): first.setdefault((tuple(jbr[kb]), insns[kb].op_str), kb)
     shared = {kb: first[(tuple(tg), insns[kb].op_str)] for kb, tg in jbr.items() if first[(tuple(tg), insns[kb].op_str)] != kb}   # br -> the first br
                                                                        # with its targets and register: one switch, not a label's phis per br

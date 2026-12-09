@@ -111,7 +111,7 @@ def signed_minmax_mem(op: str, regs: dict) -> bytes:
     """MEM_INIT after lse_cases' four signed max/min (b/h/w/x at x0..x3 with x10..x13), by the ARM ARM's datasize-signed compare."""
     m, f = bytearray(MEM_INIT), max if "max" in op else min
     for k, w in enumerate((8, 16, 32, 64)):
-        sx = lambda v: (v & ((1 << w) - 1)) - (((v >> (w - 1)) & 1) << w)
+        sx = lambda v, w=w: (v & ((1 << w) - 1)) - (((v >> (w - 1)) & 1) << w)
         a, b = 16 * k, 16 * k + w // 8
         m[a:b] = (f(sx(int.from_bytes(m[a:b], "little")), sx(regs[10 + k])) & ((1 << w) - 1)).to_bytes(w // 8, "little")
     return bytes(m)

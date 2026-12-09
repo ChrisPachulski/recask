@@ -33,13 +33,13 @@ def macho(d: bytes) -> tuple[list, list, dict]:
     """(sections [(seg, sect, addr, size, off)], sorted function starts, symbols {addr: name}) of a thin 64-bit Mach-O."""
     if struct.unpack_from("<I", d, 0)[0] != MH64: raise ValueError("not a thin 64-bit Mach-O")
     ncmds = struct.unpack_from("<I", d, 16)[0]
-    i, sects, syms, fstarts, linkedit, text = 32, [], {}, [], None, 0
+    i, sects, fstarts, text = 32, [], [], 0
+    syms: dict[int | str, int | str] = {}
     for _ in range(ncmds):
         cmd, sz = struct.unpack_from("<II", d, i)
         if cmd == 0x19:                                                # LC_SEGMENT_64
             seg = d[i + 8:i + 24].split(b"\0")[0].decode()
             vm, _vs, fo = struct.unpack_from("<3Q", d, i + 24)
-            if seg == "__LINKEDIT": linkedit = (vm, fo)
             if seg == "__TEXT": text = vm
             for k in range(struct.unpack_from("<I", d, i + 64)[0]):
                 s = i + 72 + 80 * k

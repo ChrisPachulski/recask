@@ -8,6 +8,7 @@ Library; proven by tests/adv/run_adv.py."""
 ###############
 from __future__ import annotations
 import bisect, concurrent.futures, functools, hashlib, importlib, json, multiprocessing, os, re, resource, shutil, struct, subprocess, sys, time
+from typing import Any
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 import macho
 import recompile as R
@@ -79,6 +80,13 @@ PGO_FLAGS = [] if not PGO else ["-fprofile-instr-generate"] if PGO == "generate"
     "-fprofile-instr-use=" + os.path.abspath(PGO),
     "-DGD_PGO=" + hashlib.sha256(open(PGO, "rb").read()).hexdigest()[:16]]   # the profile's hash is part of the object cache key
 LTO = os.environ.get("GDYLD_LTO", "") == "thin"                        # ThinLTO across the chunks: inlining between them, at link time
+SANITIZE = os.environ.get("GDYLD_SANITIZE", "")                        # ubsan | asan | tsan (verification build mode)
+if SANITIZE not in ("", "ubsan", "asan", "tsan"):
+    raise ValueError("GDYLD_SANITIZE must be ubsan, asan, or tsan (got %r)" % SANITIZE)
+SAN_CHUNK_FLAGS = ["-fsanitize=undefined", "-fno-sanitize=alignment", "-fno-sanitize-recover=all"] if SANITIZE == "ubsan" else []
+SAN_HOST_FLAGS = (["-fsanitize=undefined", "-fno-sanitize-recover=all"] if SANITIZE == "ubsan" else
+                  ["-fsanitize=address"] if SANITIZE == "asan" else ["-fsanitize=thread"] if SANITIZE == "tsan" else [])
+CHUNK_CFLAGS += SAN_CHUNK_FLAGS
 TIME_REAL_RE = re.compile(r"^\s+([\d.]+) real\s")                    # first line of /usr/bin/time -l
 NORETURN_RE = re.compile(r"\s*__attribute__\(\(noreturn\)\)$")        # not valid in an alias; the cast drops it implicitly
 MH_MAGIC_64, CPU_ARM64, MH_DYLIB, MH_WEAK_DEFINES = 0xFEEDFACF, 0x0100000C, 6, 0x8000
@@ -282,7 +290,7 @@ def section_symbols(m: dict) -> dict[str, int]:
     """LC_SYMTAB section symbols (local ones too) -> vmaddr; for intrinsics that the export trie does not list."""
     if not m["symtab"]: return {}
     symoff, nsyms, stroff, _strsize = m["symtab"]
-    out = {}
+    out: dict[str, int] = {}
     for k in range(nsyms):
         strx, ntype, _sect, _desc, value = struct.unpack_from("<IBBHQ", m["data"], symoff + 16 * k)
         if ntype & N_TYPE == N_SECT and not ntype & N_STAB: out.setdefault(cstr(m["data"], stroff + strx), value)
@@ -475,7 +483,7 @@ def host_slice(path: str) -> bool:
     if struct.unpack_from("<II", head, 0) == (MH_MAGIC_64, CPU_X86_64): return True
     magic, n = struct.unpack_from(">II", head, 0)
     step = {FAT_MAGIC: 20, FAT_MAGIC_64: 32}.get(magic)
-    return bool(step) and any(struct.unpack_from(">I", head, 8 + step * i)[0] == CPU_X86_64 for i in range(min(n, 64)))
+    return step is not None and any(struct.unpack_from(">I", head, 8 + step * i)[0] == CPU_X86_64 for i in range(min(n, 64)))
 
 def load_images(exe_path: str, host_names: frozenset = frozenset()) -> list[dict]:
     """Main executable then guest dylibs in dyld's load order (each image's direct deps, then a depth-first walk); deps resolved to ('guest', i) / ('host', name) / ('missing', name). host_names are install names served by the host; a dependency found on disk with an x86_64 slice is a host image too (images[0]['host_files']: install name -> path)."""
@@ -567,7 +575,8 @@ def sections_of(img: dict, stype: int) -> list:
 
 def interposes(images: list) -> tuple[dict, dict]:
     """dyld's interposing tables from the __interpose sections of dylibs, in load order: generic {replacee: replacement} for every image, specific {(interposer, replacee): next} so each interposer calls through to the previous one and the first to the original. Keys are resolutions without the weak flag."""
-    generic, specific = {}, {}
+    generic: dict[Any, Any] = {}
+    specific: dict[Any, Any] = {}
     for j, img in enumerate(images):
         if img["filetype"] != MH_DYLIB: continue
         rb = dict(img["rebases"]); bd = {a: (o, n) for a, o, n, _w, _ad in img["binds"]}
@@ -599,7 +608,7 @@ def link(images: list) -> tuple[list, list, list]:
                 raise LookupError("%s: symbol %s (ordinal %d) not found" % (os.path.basename(img["path"]), name, ordv))
             final[a] = (r, name, add, weak)
         img["gbinds"] = {a: r[1] + add for a, (r, _n, add, _w) in final.items() if r is not None and r[0] == "guest"}
-        for a, (r, name, add, weak) in final.items():
+        for a, (r, _name, add, weak) in final.items():
             if r is None: struct.pack_into("<Q", flat, a - img["vm_base"], 0)
             elif r[0] == "guest": struct.pack_into("<Q", flat, a - img["vm_base"], (r[1] + add) & (2 ** 64 - 1))
             else: host_binds.append((a - img["vm_base"] + img["load"], r[1], add, weak))
@@ -792,7 +801,8 @@ def function_bounds(img: dict) -> list[tuple[int, int]]:
 
 def eh_resume_points(img: dict, bounds: list[tuple[int, int]]) -> dict[int, list[int]]:
     """Lifted function start -> landing pads of every LSDA whose function lies in it (pads must stay inside)."""
-    out, starts = {}, [b[0] for b in bounds]
+    out: dict[int, list[int]] = {}
+    starts = [b[0] for b in bounds]
     for fn, lsda in sorted({**eh_frame_lsdas(img), **unwind_info_lsdas(img)}.items()):
         k = bisect.bisect_right(starts, fn) - 1
         if k < 0 or fn >= bounds[k][1]: raise LookupError("%s: LSDA for 0x%x outside every function" % (os.path.basename(img["path"]), fn))
@@ -854,7 +864,7 @@ def refs_meeting(refs: list | None, lo: int, hi: int) -> list | None:
     """The pointer_refs ranges (at most a page long) that meet [lo, hi); None when refs is."""
     return None if refs is None else [r for r in refs[bisect.bisect_left(refs, (lo - 0x1000, 0)):bisect.bisect_left(refs, (hi, 0))] if r[1] > lo]
 
-def decoded_lift(read: object, ptrs: list, gots: dict, insns: list, fstarts: set, cname: str, resume: list | None = None,
+def decoded_lift(read: Any, ptrs: list, gots: dict, insns: list, fstarts: set, cname: str, resume: list | None = None,
                  msg: dict | None = None, abi: bool = False, noret: frozenset = frozenset(), refs: list | None = None,
                  rejoin: frozenset = frozenset()) -> tuple:
     """R.lift_function with the jump-table reader, the per-function proof that no code pointer lands in its interior, and inline-cached indirect and import-stub calls (gots: stub vmaddr -> GOT vmaddr; msg: GOT vmaddr -> objc_msgSend family member, msg_gots; abi: not abi_ok; noret: noreturn_starts; refs: pointer_refs, of which the ranges that meet the function go to the lift: a label table's words may be rewritten to any of them)."""
@@ -915,7 +925,7 @@ def abi_plan(images: list, lifts: list) -> list[tuple[str, set, set, set, set, d
     fns = {at(k, a): (k, a, f) for k, li in enumerate(lifts) for a, f in li["abi_fn"].items()}
     ins, outs = {g: f[0] for g, (_k, _a, f) in fns.items()}, {g: f[1] for g, (_k, _a, f) in fns.items()}
     calls = {g: [(at(k, r[1]), e, s) if r[0] == "d" else (images[k]["gbinds"].get(r[1]), 0, s) for r, e, s in f[2]] for g, (k, _a, f) in fns.items()}
-    users = {}
+    users: dict[int, list[int]] = {}
     for g, cs in calls.items():
         for t, _e, _s in cs: users.setdefault(t, []).append(g)
     work = list(fns)
@@ -928,7 +938,7 @@ def abi_plan(images: list, lifts: list) -> list[tuple[str, set, set, set, set, d
     plan = []
     for k, (img, li) in enumerate(zip(images, lifts)):
         bad = {a for g, (j, a, _f) in fns.items() if j == k and (ins[g] or outs[g])}
-        say = lambda a: "0x%x %s" % (a, " and ".join(p for p in ("reads %s at entry" % R.reg_names(ins[at(k, a)]) if ins[at(k, a)] else "",
+        say = lambda a, k=k: "0x%x %s" % (a, " and ".join(p for p in ("reads %s at entry" % R.reg_names(ins[at(k, a)]) if ins[at(k, a)] else "",
                                                                "leaves %s changed" % R.reg_names(outs[at(k, a)]) if outs[at(k, a)] else "") if p))
         taken = sorted(bad & li["abi_taken"])
         why = abi_ok(img) or ("%s, and a pointer or an export reaches it%s" % (say(taken[0]), " (%d more)" % (len(taken) - 1) if len(taken) > 1 else "")
@@ -970,7 +980,8 @@ def raw_branch_target(w: int, a: int) -> int | None:
 
 def interior_candidates(img: dict, bounds: list) -> dict[int, list[tuple[int, int]]]:
     """Function start -> [(site, target)] for every word in it that decodes (raw) as a direct branch into another function's interior."""
-    starts, out = [b[0] for b in bounds], {}
+    starts = [b[0] for b in bounds]
+    out: dict[int, list[tuple[int, int]]] = {}
     for addr, size, off in code_sections(img):
         words = struct.unpack_from("<%dI" % (size // 4), img["data"], off)
         for n, w in enumerate(words):
@@ -986,7 +997,8 @@ def interior_entries(img: dict, bounds: list, pads: dict, sj: set, ptrs: list, r
     cands, starts = interior_candidates(img, bounds), [b[0] for b in bounds]
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True; md.skipdata = True
     read = functools.partial(read_vm, img)
-    ents, todo = {}, set(cands)
+    ents: dict[int, list[int]] = {}
+    todo = set(cands)
     while todo:
         g = min(todo); todo.discard(g)
         lo, hi = bounds[bisect.bisect_left(starts, g)]
@@ -1006,7 +1018,7 @@ def interior_entries(img: dict, bounds: list, pads: dict, sj: set, ptrs: list, r
                 if f in cands: todo.add(f)                             # new roots in f may reach more of its branches
     return ents
 
-def function_sources(img: dict, k: int, lift: object, entries: dict, cxx: bool = False) -> object:
+def function_sources(img: dict, k: int, lift: Any, entries: dict, cxx: bool = False) -> Any:
     """Yield (addresses defined, C source, instructions, unsupported, resumable, flag facts, C++ wrapper source) per function (flag facts: R.lift_function_x's flag_facts; None, unknown, when lift does not give them). A function with resume points (landing pads, setjmp return sites) or extra entry points is a body func(c, entry) plus wrappers: func_<start> and one func_<entry> per extra entry; with resume points the wrappers are C++ (eh_wrappers: the body under try/catch, gd_eh_run_at's semantics) and the body and its resume table are external, else they are C and the body static (an extra entry's code may return past its host caller, e.g. through an epilogue of a frame an earlier call made: gd_ent_ret then sets c->unw to the real return address and every call site on the host stack returns until it matches, recompile GD_RC); an intrinsic replaces the whole function with a host call."""
     sc = source_context(img, entries)
     sections = [macho.iter_functions(a, img["data"][o:o + n], img["fstarts"]) for a, n, o in code_sections(img)]
@@ -1024,7 +1036,7 @@ def source_context(img: dict, entries: dict) -> dict:
         intr[syms[name]] = host
     return {"fset": fset, "sj": sj, "pads": pads, "intr": intr}
 
-def function_source(img: dict, k: int, lift: object, entries: dict, cxx: bool, sc: dict, start: int, insns: list) -> tuple:
+def function_source(img: dict, k: int, lift: Any, entries: dict, cxx: bool, sc: dict, start: int, insns: list) -> tuple:
     """function_sources' tuple for the one function at start (insns: its capstone instructions; sc: source_context)."""
     fset, sj, pads, intr = sc["fset"], sc["sj"], sc["pads"], sc["intr"]
     rp, ents = resume_points(insns, pads.get(start, []), sj), entries.get(start, [])
@@ -1078,10 +1090,10 @@ def write_chunk(out_dir: str, k: int, j: int, text: str, addrs: list) -> list[tu
     with open(path, "w") as f: f.write(text)
     return [(path, j, addrs)]
 
-def write_chunks(out_dir: str, k: int, sources: object, emit: object) -> tuple[list, dict]:
+def write_chunks(out_dir: str, k: int, sources: Any, emit: Any) -> tuple[list, dict]:
     """Stream function_sources tuples into chunk files of CHUNK_INSNS instructions as they fill (one chunk in memory), each with its C++ wrapper unit image<k>_<j>_eh.cpp when it has resumable functions; emit(index, sources, addresses) -> chunk text, '' for no file. Returns ([(path, index, addresses)], {'unsupported', 'instructions', 'resumable', 'flags': [(addresses defined, flag facts)] of every function with a non-empty or unknown flag_facts, 'eh_units': wrapper unit paths, 'abi_fn': {function start: recompile abi_check facts}, 'abi_late': direct callees whose callers read registers past their results})."""
     out, cur, addrs, ehs, n, j = [], [], [], [], 0, 0
-    tot = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}, "abi_late": set()}
+    tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}, "abi_late": set()}
     for ads, src, ni, uns, res, fc, eh in sources:
         cur.append(src); addrs += ads; n += ni; ehs += [eh] if eh else []
         tot["unsupported"] += uns; tot["instructions"] += ni; tot["resumable"] += res
@@ -1180,10 +1192,10 @@ def tail_text(img: dict, k: int, chunks: list) -> str:
         "static const GPair* const m%d_cp[] = {%s};" % (k, ", ".join("m%d_p%d" % (k, r[0]) for r in rows) or "0"),
         "static const int m%d_cn[] = {%s};" % (k, ", ".join("%d" % r[3] for r in rows) or "0"),
         tab("m%d_sa" % k, [a for a, _g in gots]), tab("m%d_sg" % k, [(g - img["vm_base"] + img["load"]) & MASK64 for _a, g in gots]),
-        "static long gd_bs(const uint64_t* t, long n, uint64_t a) { long lo = 0, hi = n; while (lo < hi) { long m = (lo + hi) / 2;"
-        " if (t[m] <= a) lo = m + 1; else hi = m; } return lo - 1; }   /* last index with t[i] <= a, -1 if none */",
-        "static long gd_bsp(const GPair* t, long n, uint64_t a) { long lo = 0, hi = n; while (lo < hi) { long m = (lo + hi) / 2;"
-        " if (t[m].a <= a) lo = m + 1; else hi = m; } return lo - 1; }",
+        ("static long gd_bs(const uint64_t* t, long n, uint64_t a) { long lo = 0, hi = n; while (lo < hi) { long m = (lo + hi) / 2;"
+         " if (t[m] <= a) lo = m + 1; else hi = m; } return lo - 1; }   /* last index with t[i] <= a, -1 if none */"),
+        ("static long gd_bsp(const GPair* t, long n, uint64_t a) { long lo = 0, hi = n; while (lo < hi) { long m = (lo + hi) / 2;"
+         " if (t[m].a <= a) lo = m + 1; else hi = m; } return lo - 1; }"),
         "const GPair* m%d_lookup_p(uint64_t a) { long j = gd_bs(m%d_lo, %d, a); if (j < 0) return 0; uint64_t g = a + GUEST_BASE;"
         " long i = gd_bsp(m%d_cp[j], m%d_cn[j], g); return i >= 0 && m%d_cp[j][i].a == g ? &m%d_cp[j][i] : 0; }" % (k, k, len(rows), k, k, k, k),
         "gfn m%d_lookup(uint64_t a) { const GPair* p = m%d_lookup_p(a); return p ? p->f : 0; }" % (k, k),
@@ -1236,7 +1248,7 @@ def lift_chunk(img: dict, k: int, out_dir: str, pre: dict, sc: dict, j: int, rec
     """Chunk j of image k from its function records (function_plan): writes it and its C++ wrapper unit as write_chunks would; ([(path, j, addresses)] or [], totals as write_chunks')."""
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True; md.skipdata = True   # macho.iter_functions' decoder
     cur, addrs, ehs = [], [], []
-    tot = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}, "abi_late": set()}
+    tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}, "abi_late": set()}
     for s, e, o in recs:
         insns = list(md.disasm(img["data"][o:o + e - s], s))
         if len(insns) != (e - s) // 4: raise ValueError("%s: function 0x%x decoded to %d items, planned %d" % (img["path"], s, len(insns), (e - s) // 4))
@@ -1277,15 +1289,18 @@ def lift_tasks(plans: list[list]) -> list[tuple[int, int, int]]:
 def lift_images(images: list, out_dir: str, host_gots: list[frozenset], jobs: int = LIFT_JOBS) -> tuple[list[dict], dict]:
     """lift_image of every image, in jobs forked worker processes when jobs > 1 and there are at least LIFT_MIN_CHUNKS chunks (files, totals and order identical to the serial lift: each chunk's functions come from function_plan, results merge in chunk order); ([lift_image result], worker stats)."""
     plans = [function_plan(img) for img in images] if jobs > 1 else []
-    if jobs <= 1 or None in plans or sum(len(p) for p in plans) < LIFT_MIN_CHUNKS:
+    if jobs <= 1 or any(p is None for p in plans):
+        return [lift_image(img, k, out_dir, g) for k, (img, g) in enumerate(zip(images, host_gots))], {"jobs": 1}
+    good_plans = [p for p in plans if p is not None]
+    if sum(len(p) for p in good_plans) < LIFT_MIN_CHUNKS:
         return [lift_image(img, k, out_dir, g) for k, (img, g) in enumerate(zip(images, host_gots))], {"jobs": 1}
     pres = [lift_prep(img) for img in images]
-    ctx = {"images": images, "pre": pres, "sc": [source_context(img, p["ents"]) for img, p in zip(images, pres)], "plan": plans, "out_dir": out_dir}
-    tasks = lift_tasks(plans)
+    ctx = {"images": images, "pre": pres, "sc": [source_context(img, p["ents"]) for img, p in zip(images, pres)], "plan": good_plans, "out_dir": out_dir}
+    tasks = lift_tasks(good_plans)
     with concurrent.futures.ProcessPoolExecutor(min(jobs, len(tasks)), mp_context=multiprocessing.get_context("fork"),
                                                 initializer=lift_worker_init, initargs=(ctx,)) as pool:
         done = list(pool.map(lift_task_forked, tasks))
-    rss = {}
+    rss: dict[int, int] = {}
     for _c, _t, pid, r in done: rss[pid] = max(rss.get(pid, 0), r)
     by_img = [[d for t, d in zip(tasks, done) if t[0] == k] for k in range(len(images))]
     out = [lift_finish(img, k, out_dir, pres[k], [c for d in ds for c in d[0]], merge_totals([t for d in ds for t in d[1]]), host_gots[k])
@@ -1297,9 +1312,9 @@ def host_gots_of(img: dict, host_binds: list) -> frozenset:
     return frozenset(a - img["load"] + img["vm_base"] for a, _n, _ad, _w in host_binds if img["load"] <= a < img["load"] + img["vm_size"])
 
 def flag_needs(f: int, origins: frozenset, owner: dict, extra: frozenset = frozenset(), mode: str = NZCV_MODE,
-               host: frozenset = frozenset()) -> list[tuple[str, object]]:
+               host: frozenset = frozenset()) -> list[tuple[str, Any]]:
     """What a flag sink in function f needs, per origin of the value it sees: ('R', f) f must get NZCV from its callers, ('R', e) extra entry point e must get it from the direct branches into it, ('T', g) callee g must store NZCV at its returns, ('ALL', why) unplaceable (a resume point, an indirect call's or a stub call's return). An origin carried through an undecoded br's edges to every word (recompile flag_origins ('B', o)) counts as o in every mode: the br may really land there. mode (NZCV_MODE): 'exact' every origin counts; 'nob' (name kept from a first version that dropped 'B' origins, which lost real needs) not the return of a stub bound to a host import (host: those stubs; the arm64 host code's NZCV has no x86-64 counterpart); 'direct' (a model, not sound) only entries, extra entries and direct callees count."""
-    out = []
+    out: list[tuple[str, Any]] = []
     for o in origins:
         if isinstance(o, tuple) and o[0] == "B": o = o[1]
         if o == "E": out.append(("R", f))
@@ -1316,7 +1331,7 @@ def flag_plan(rows: list, taken: list, extra: frozenset = frozenset(), mode: str
     owner = {a: ads[0] for ads, _fc in rows for a in ads}
     facts = {ads[0]: fc for ads, fc in rows}
     if any(fc is None for fc in facts.values()): return True, set(), set(), "a function's flag facts are unknown"
-    callers = {}
+    callers: dict[int, list[tuple[int, frozenset]]] = {}
     for f, fc in facts.items():
         for g, o in fc["sites"].items(): callers.setdefault(g if g in extra else owner.get(g, g), []).append((f, o))
     r_set, t_set, taken_set = set(), set(), set(taken)
@@ -1337,8 +1352,8 @@ def flag_plan(rows: list, taken: list, extra: frozenset = frozenset(), mode: str
     return False, r_set, t_set, ""
 
 def flags_header(everywhere: bool, readers: set, returners: set, msg_slots: dict | None = None, abi: bool = False,
-                 rets: set = frozenset(), xd: set = frozenset(), xg: set = frozenset(), leaf: dict | None = None,
-                 cse: bool = False, keep: set = frozenset(), norc: bool = False, ocs: dict | None = None) -> str:
+                 rets: set | frozenset = frozenset(), xd: set | frozenset = frozenset(), xg: set | frozenset = frozenset(), leaf: dict | None = None,
+                 cse: bool = False, keep: set | frozenset = frozenset(), norc: bool = False, ocs: dict | None = None) -> str:
     """gd_flags_<k>.h text (passed with -include to the image's chunks): GD_FLAGS_ALL and the GDF_IN_ / GDF_RET_ names recompile.flag_wrap tests, GD_MSG_SLOT<k> (msg_slots: MSG_SENDS index -> its import slot address; recompile GD_MSGSEND) GD_ABI (abi: the image runs under the AAPCS64 register contract, recompile localize) the GDA_RET_, GDA_X_ and GDA_G_ names (rets, xd, xg: abi_plan), the GDA_O_ masks (ocs: abi_plan) GDL_<got> (leaf: GOT vmaddr -> (import slot address, LEAF_DIRECT name); recompile got_call), GD_CSE (cse: no guest unwinder reads saved registers off the guest stack), the GDA_K_ names (keep: abi_plan; recompile CSE_KEEP) and GD_NORC (norc: no guest image in the process has an extra entry point, whose wrappers are the only code that sets c->unw; recompile GD_RC)."""
     slots = [] if not msg_slots else ["#define GD_MSG_SLOT%d 0x%xULL\n" % (k, (msg_slots or {}).get(k, 1)) for k in range(3)]
     return "".join(["/* generated by gdyld.py: NZCV stores at calls and returns (recompile.flag_wrap) */\n#define GD_FLAGS_ALL %d\n#define GD_ABI %d\n" % (int(everywhere), int(abi))]
@@ -1364,11 +1379,11 @@ def dispatch_text(images: list, nimp: int, leaf: frozenset = frozenset()) -> str
                         "static __attribute__((noinline)) void gd_icall_miss(CPU* c, uint64_t t, const GPair** ic, const GPair** e) {"
                         " const GPair* p = 0; %s %s if (!p) p = gd_native_pair(t); if (p) __atomic_store_n(e, p, __ATOMIC_RELAXED);"
                         " if (p) { __atomic_store_n(ic, p, __ATOMIC_RELAXED); p->f(c); return; } dispatch(c, t); }" % (find, imps),
-                        "void gd_icall_slow(CPU* c, uint64_t t, const GPair** ic) {"
-                        " const GPair** e = &gd_gic[(uint32_t)((t >> 2) ^ (t >> 18)) & 0xffff];"
-                        " const GPair* p = __atomic_load_n(e, __ATOMIC_RELAXED);"
-                        " if (__builtin_expect(p && p->a == t, 1)) { __atomic_store_n(ic, p, __ATOMIC_RELAXED); p->f(c); return; }"
-                        " gd_icall_miss(c, t, ic, e); }", ""])
+                        ("void gd_icall_slow(CPU* c, uint64_t t, const GPair** ic) {"
+                         " const GPair** e = &gd_gic[(uint32_t)((t >> 2) ^ (t >> 18)) & 0xffff];"
+                         " const GPair* p = __atomic_load_n(e, __ATOMIC_RELAXED);"
+                         " if (__builtin_expect(p && p->a == t, 1)) { __atomic_store_n(ic, p, __ATOMIC_RELAXED); p->f(c); return; }"
+                         " gd_icall_miss(c, t, ic, e); }"), ""])
 
 def cpu_typedefs() -> str:
     lines = [ln for ln in R.C_PRELUDE.splitlines() if ln.startswith(("typedef float gv4f", "typedef union {", "typedef struct { uint64_t X[31]"))]
@@ -1432,7 +1447,7 @@ def declared_names(sdk: str, headers: list) -> tuple[set, list]:
     data = set(re.findall(r"\bextern\b[^;(){}]*?\b([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?:__attribute__|__asm|;)", r.stdout))
     return fn | data, usable
 
-def abi_spelling(t: object, ci: object) -> str | None:
+def abi_spelling(t: Any, ci: Any) -> str | None:
     """A C type spelled as its x86-64 ABI equivalent (same-width integer, void*, float, double, a _Complex of them), else None:
     a struct or union by value, a function or block pointer (it needs a typed bridge), long double, a vector."""
     K = ci.TypeKind; t = t.get_canonical()
@@ -1458,7 +1473,9 @@ def c_view_header(sdk: str, headers: list, wanted: set, defines: list) -> list:
         for c in tu.cursor.get_children():
             if c.kind != ci.CursorKind.FUNCTION_DECL or c.spelling not in wanted or c.spelling in decls or c.type.is_function_variadic(): continue
             sp = [abi_spelling(c.type.get_result(), ci)] + [abi_spelling(a, ci) for a in c.type.argument_types()]
-            if None not in sp: decls[c.spelling] = "%s %s(%s);" % (sp[0], c.spelling, ", ".join(sp[1:]) or "void")
+            if all(s is not None for s in sp):
+                sps = [s for s in sp if s is not None]
+                decls[c.spelling] = "%s %s(%s);" % (sps[0], c.spelling, ", ".join(sps[1:]) or "void")
     if not decls: return []
     body = "#include <stdint.h>\n" + "".join(decls[n] + "\n" for n in sorted(decls))
     out = os.path.join(HERE, "build", "cview_%s.h" % hashlib.sha256(body.encode()).hexdigest()[:16])
@@ -1475,7 +1492,8 @@ def c_prototypes(sdk: str, headers: list) -> dict[str, str]:
     tu = ci.Index.create().parse("protos.cpp", args=["-x", HOST_LANG, "-std=c++17", "-nostdinc++", "-isysroot", sdk, "-target", "x86_64-apple-macos11",
                                                      "-resource-dir", res], unsaved_files=[("protos.cpp", src)],
                                  options=ci.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
-    out, todo = {}, list(tu.cursor.get_children())
+    out: dict[str, str] = {}
+    todo = list(tu.cursor.get_children())
     while todo:
         c = todo.pop(0)
         if c.kind == ci.CursorKind.LINKAGE_SPEC: todo = list(c.get_children()) + todo
@@ -1498,7 +1516,7 @@ def unavailable_names(sdk: str, headers: list) -> set[str]:
             out.add(c.spelling)
     return out
 
-def method_variadic(m: object, owner: str, cmeth: int) -> tuple | None:
+def method_variadic(m: Any, owner: str, cmeth: int) -> tuple | None:
     """(class, selector, class method?, VK kind, format index, va_list index) of a variadic or va_list ObjC method cursor, else None; indexes count parameters from 1."""
     params = [(c.spelling, c.type.spelling) for c in m.get_children() if c._kind_id == 10]     # PARM_DECL
     toks = [t.spelling for t in m.get_tokens()]
@@ -1530,26 +1548,26 @@ def objc_variadics(sdk: str, headers: list) -> list[tuple]:
                 if v: out.add(v)
     return sorted(out, key=lambda v: (v[1], v[0], v[2]))
 
-def fn_pointer(t: object) -> bool:
+def fn_pointer(t: Any) -> bool:
     """True for a libclang type that is (a typedef of) a pointer to a function."""
     import clang.cindex as ci
     c = t.get_canonical()
     return c.kind == ci.TypeKind.POINTER and c.get_pointee().kind in (ci.TypeKind.FUNCTIONPROTO, ci.TypeKind.FUNCTIONNOPROTO)
 
-def blk_pointer(t: object) -> bool:
+def blk_pointer(t: Any) -> bool:
     """True for a libclang type that is (a typedef of) a block pointer with a fixed parameter list."""
     import clang.cindex as ci
     c = t.get_canonical()
     return c.kind == ci.TypeKind.BLOCKPOINTER and c.get_pointee().kind == ci.TypeKind.FUNCTIONPROTO and not c.get_pointee().is_function_variadic()
 
-def prop_setter(p: object) -> str | None:
+def prop_setter(p: Any) -> str | None:
     """Setter selector of an ObjC property cursor (setter= attribute or set<Name>:), None when readonly."""
     toks = [t.spelling for t in p.get_tokens()]
     if "readonly" in toks: return None
     i = next((i for i in range(len(toks) - 3) if toks[i] == "setter" and toks[i + 1] == "="), None)
     return toks[i + 2] + ":" if i is not None else "set%s%s:" % (p.spelling[:1].upper(), p.spelling[1:])
 
-def vec_record(t: object, depth: int = 0) -> bool:
+def vec_record(t: Any, depth: int = 0) -> bool:
     """True for a libclang type that is a struct/union (or array of them) holding a SIMD vector anywhere inside: ObjC type encodings drop the vector, so the encoded record is smaller than the real one."""
     import clang.cindex as ci
     c = t.get_canonical()
@@ -1563,7 +1581,7 @@ def enc_key(enc: str) -> str:
     """An ObjC method encoding without offsets and qualifiers (gobjc.hpp enc_key() is the same): the header's and the runtime's spelling of one method agree on it."""
     return "".join(ch for ch in enc if not ch.isdigit() and ch not in "rnNoORV+")
 
-def vec_rows(m: object) -> set[tuple]:
+def vec_rows(m: Any) -> set[tuple]:
     """(selector, enc_key) of an ObjC method or property cursor whose return or parameter type is a record holding a SIMD vector; empty otherwise."""
     if m._kind_id in (16, 17):                                         # method: its encoding names every type in order
         parms = [p.type for p in m.get_children() if p._kind_id == 10]
@@ -1669,7 +1687,7 @@ def fn_ref(name: str, k: int, protos: dict | None) -> tuple[str, str]:
 
 def import_keys(host_binds: list) -> dict[tuple, tuple]:
     """(install name, symbol) of every host bind -> its import key: (install name, symbol) only for a symbol that two or more host libraries are asked for (each resolved in its own library), else ('', symbol), one shared import."""
-    libs = {}
+    libs: dict[str, set[str]] = {}
     for _a, (lib, n), _ad, _w in host_binds: libs.setdefault(n, set()).update([lib] if lib else [])
     return {(lib, n): (lib, n) if lib and len(libs[n]) > 1 else ("", n) for _a, (lib, n), _ad, _w in host_binds}
 
@@ -1761,7 +1779,7 @@ def bridge_hpp(keys: list, declared: set, lib_paths: dict, weak: set, v8idx: dic
     """bridge.hpp text and class -> import names; ui: import keys behind the window-server / UI / GPU guard; fns: C functions the headers declare; ext: import key -> bridge entry from a host-library extension (EXTENSIONS)."""
     ents = [(ext or {}).get(n) or bridge_entry(n, declared, k, lib_paths.get(n[0], n[0]), n in weak, v8idx, protos, noesc, n in ui, fns)
             for k, n in enumerate(keys)]
-    classes = {}
+    classes: dict[str, list[str]] = {}
     for n, (_e, cls, _d) in zip(keys, ents): classes.setdefault(cls, []).append(n[1])
     body = ",\n".join("  " + e for e, _c, _d in ents + [("GD_U(\"<sentinel>\")", "", "")])
     return ("/* generated by gdyld.py: one entry per host import, slot k at GD_IMPORT_BASE + k*GD_IMP_SLOT */\n"
@@ -1840,14 +1858,14 @@ def peak_rss_mb() -> int:
     """This process's peak RSS so far, MB (macOS ru_maxrss is bytes)."""
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20)
 
-def run_timed(cmd: list) -> subprocess.CompletedProcess:
+def run_timed(cmd: list) -> Any:
     """run() under /usr/bin/time -l; the job's peak RSS (bytes) and wall seconds land in .rss / .secs, not in stderr."""
     r = run(["/usr/bin/time", "-l"] + cmd)
     lines = r.stderr.splitlines()
     cut = next((i for i, ln in enumerate(lines) if TIME_REAL_RE.match(ln)), len(lines))
     tail = "\n".join(lines[cut:])
     rss, real = re.search(r"(\d+)\s+maximum resident set size", tail), TIME_REAL_RE.match(lines[cut]) if cut < len(lines) else None
-    out = subprocess.CompletedProcess(cmd, r.returncode, r.stdout, "\n".join(lines[:cut]))
+    out: Any = subprocess.CompletedProcess(cmd, r.returncode, r.stdout, "\n".join(lines[:cut]))
     out.rss, out.secs = int(rss.group(1)) if rss else 0, float(real.group(1)) if real else 0.0
     return out
 
@@ -1856,13 +1874,13 @@ def compiler_id(cc: str) -> str:
     """cc's --version text and the default SDK's build version: an Xcode, Command Line Tools or SDK update changes it."""
     return run([cc, "--version"]).stdout + run(["/usr/bin/xcrun", "--show-sdk-build-version"]).stdout
 
-def cached_compile(cmd: list) -> subprocess.CompletedProcess:
+def cached_compile(cmd: list) -> Any:
     """Compile one C chunk through the content-addressed object cache (key: compiler_id + flags + source text)."""
     src, obj = cmd[-3], cmd[-1]
     key = hashlib.sha256((compiler_id(cmd[0]) + "\0" + " ".join(cmd[:-4]) + "\0" + open(src).read()).encode()).hexdigest()
     hit = os.path.join(OBJ_CACHE, key + ".o")
     if os.path.isfile(hit):
-        shutil.copyfile(hit, obj); r = subprocess.CompletedProcess(cmd, 0, "", ""); r.rss, r.secs = 0, 0.0; return r
+        shutil.copyfile(hit, obj); r: Any = subprocess.CompletedProcess(cmd, 0, "", ""); r.rss, r.secs = 0, 0.0; return r
     r = run_timed(cmd)
     if r.returncode == 0:
         os.makedirs(OBJ_CACHE, exist_ok=True); shutil.copyfile(obj, hit + ".tmp%d" % os.getpid()); os.replace(hit + ".tmp%d" % os.getpid(), hit)
@@ -1883,14 +1901,16 @@ def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flag
     """Compile image chunks (C or C++, cached, unwind tables so host exceptions cross them; unit_flags: extra flags per unit) and host.cpp (C++; no libc++ headers unless host_flags bring them) with at most BUILD_JOBS jobs; link. Returns ('' or the error, [(unit, secs, peak RSS)])."""
     cmds = [c_compile_cmd(u, (unit_flags or {}).get(u)) if u.endswith((".c", ".cc")) else
             [CLANGXX, "-arch", "x86_64", "-std=c++17", "-O2", "-w", "-funwind-tables", "-c", u, "-o", u + ".o"] if u.endswith("_eh.cpp") else
-            [CLANGXX, "-arch", "x86_64", "-std=c++17", "-nostdinc++", "-O1", "-w", "-I", HERE, "-I", out_dir] + (host_flags or [])
+            [CLANGXX, "-arch", "x86_64", "-std=c++17", "-nostdinc++", "-O1", "-Wall", "-Wextra",
+             "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unneeded-internal-declaration",
+             "-I", HERE, "-I", out_dir] + SAN_HOST_FLAGS + (host_flags or [])
             + ["-x", HOST_LANG, "-c", u, "-o", u + ".o"] for u in units]
     with concurrent.futures.ThreadPoolExecutor(BUILD_JOBS) as pool:
         results = list(pool.map(lambda c: cached_compile(c) if c[-3].endswith((".c", ".cc", "_eh.cpp")) else run_timed(c), cmds))
     stats = [(os.path.basename(c[-3]), r.secs, r.rss) for c, r in zip(cmds, results)]
     bad = [r for r in results if r.returncode]
     if bad: return bad[0].stderr[-3000:], stats
-    lk = [CLANGXX, "-arch", "x86_64"] + [u + ".o" for u in units] + link_flags + ["-Wl,-stack_size," + HOST_MAIN_STACK, "-o", exe]
+    lk = [CLANGXX, "-arch", "x86_64"] + SAN_HOST_FLAGS + [u + ".o" for u in units] + link_flags + ["-Wl,-stack_size," + HOST_MAIN_STACK, "-o", exe]
     json.dump({"host": next((c for c in cmds if c[-3].endswith("host.cpp")), []), "link": lk}, open(os.path.join(out_dir, "host_link_cmds.json"), "w"))
     r = run_timed(lk)                                                 # host_link_cmds.json: tools/relink_host.py redoes these two steps
     return (r.stderr[-3000:] if r.returncode else ""), stats + [("link", r.secs, r.rss)]
@@ -1958,7 +1978,7 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     t_lift = time.time()
     lifts, lstats = lift_images(images, out_dir, [host_gots_of(img, host_binds) for img in images])
     report.append("lift: %.0f s, %s" % (time.time() - t_lift, lstats))
-    for k, (img, li, (why, xd, xg, rets, keep, ocs, nol)) in enumerate(zip(images, lifts, abi_plan(images, lifts))):
+    for img, li, (why, xd, xg, rets, keep, ocs, nol) in zip(images, lifts, abi_plan(images, lifts)):
         units += li["units"]; ninsn += li["instructions"]; nres += li["resumable"]
         plans.append((li["units"], flag_plan(li["flags"], li["flag_readers_taken"], li["flag_extra"], host=li["flag_host"]), (not why, rets, xd, xg, keep, ocs)))
         report.append("register contract %s: %s; machine-outlined bodies: %s" % (os.path.basename(img["path"]), "full sync at every call (%s)" % why if why else

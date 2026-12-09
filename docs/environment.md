@@ -17,6 +17,7 @@ None of these is needed for an ordinary translation.
 | `GDYLD_CHUNK_XFLAGS` | empty | Extra clang flags for the lifted chunks; the code marks it as for experiments only. |
 | `GDYLD_PGO` | unset | `generate` builds the chunks with profile instrumentation, so the translated program writes a profile when it exits (to `LLVM_PROFILE_FILE`, `default.profraw` if that is unset). A path to a profile merged with `xcrun llvm-profdata merge` builds the chunks optimized with it. |
 | `GDYLD_LTO` | unset | `thin` compiles the chunks for ThinLTO, so clang inlines between them at link time; the link takes longer and caches its work under `GDYLD_OBJCACHE`. |
+| `GDYLD_SANITIZE` | unset | `ubsan` instruments lifted chunks (excluding unaligned guest loads) and `host.cpp` with `-fsanitize=undefined -fno-sanitize-recover=all`; `asan` and `tsan` instrument `host.cpp` with AddressSanitizer or ThreadSanitizer. |
 
 With `GDYLD_NZCV` at `exact` or `nob`, a flag value whose origin cannot be placed makes the whole translation store NZCV at every call and return; `direct` ignores such origins instead.
 `exact` and `nob` differ only in how they treat calls and tail calls through stubs to host imports.

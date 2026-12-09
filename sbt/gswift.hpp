@@ -29,6 +29,7 @@ namespace gsw {
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 /* a closure stub whose slot names guest code g and the typed entry e (one shared table with gbridge's Pool) */
 static void* closure(uint64_t g, const void* e) {
+  GD_ASSERT(g != 0 && e != nullptr, "gsw: closure requires non-null guest and entry");
   int n = __atomic_load_n(&ncslot, __ATOMIC_ACQUIRE);
   for (int i = 0; i < n && i < GD_MAX_CLOSURES; i++)
     if (__atomic_load_n(&CSLOT[i].guest, __ATOMIC_ACQUIRE) == g && CSLOT[i].entry == e) return CSTUB + i * CSTUB_SZ;

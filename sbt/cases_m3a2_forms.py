@@ -139,11 +139,11 @@ def float_cases(rng: random.Random) -> list[dict]:
         out += [vcase("fcvtl 4s<-4h specials %d" % k, "fcvtl v0.4s, v1.4h", vh), vcase("fcvtl2 4s<-8h specials %d" % k, "fcvtl2 v0.4s, v1.8h", vh),
                 vcase("fcvt s<-h %d" % k, "fcvt s0, h1", vh), vcase("fcvt d<-h %d" % k, "fcvt d0, h1", vh)]
     halfway = [0x3F801000, 0x3F803000, 0x387FC000, 0x33000000, 0x33000001, 0x477FF000, 0x477FEFFF, 0x38800000, 0x387FFFFF]
-    for k, x in enumerate(F32 + halfway + [rng.getrandbits(32) for _ in range(6)]):
+    for x in F32 + halfway + [rng.getrandbits(32) for _ in range(6)]:
         out.append(vcase("fcvt h<-s %#x" % x, "fcvt h0, s1", {0: (0, 0), 1: (x, 0)}))
     dhalf = [0x3FF0020000000000, 0x3FF0060000000000, 0x3FF0020000000001, 0x3E70000000000000, 0x40EFFE0000000000, 0x40EFFDFFFFFFFFFF,
              0x3E6FFFFFFFFFFFFF, 0x3F10000000000000, 0x0000000000000001]
-    for k, x in enumerate(F64 + dhalf + [rng.getrandbits(64) for _ in range(6)]):
+    for x in F64 + dhalf + [rng.getrandbits(64) for _ in range(6)]:
         out.append(vcase("fcvt h<-d %#x" % x, "fcvt h0, d1", {0: (0, 0), 1: (x, 0)}))
     out += [vcase("fcvtl 4s<-4h random %d" % k, "fcvtl v0.4s, v1.4h", vrand(rng, [0, 1])) for k in range(3)]
     return out

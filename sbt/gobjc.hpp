@@ -51,6 +51,7 @@ enum { TAB_N = 1 << 16 };
 struct Tab { uint64_t k[TAB_N], v[TAB_N]; int used; };
 static unsigned th(uint64_t a) { return (unsigned)((a * 0x9E3779B97F4A7C15ULL) >> 48) & (TAB_N - 1); }
 static uint64_t tget(const Tab& t, uint64_t key) {
+  if (!key) return 0;
   for (unsigned i = th(key);; i = (i + 1) & (TAB_N - 1)) {
     uint64_t k = __atomic_load_n(&t.k[i], __ATOMIC_ACQUIRE);
     if (!k) return 0;
@@ -58,6 +59,8 @@ static uint64_t tget(const Tab& t, uint64_t key) {
   }
 }
 static void tput(Tab& t, uint64_t key, uint64_t val) {        /* caller holds mu (or runs before any other thread) */
+  GD_ASSERT(key != 0, "gobjc: Tab key must be non-zero");
+  GD_ASSERT(val != 0, "gobjc: Tab val must be non-zero");
   unsigned i = th(key);
   while (t.k[i] && t.k[i] != key) i = (i + 1) & (TAB_N - 1);
   if (!t.k[i] && ++t.used > TAB_N / 2) die("gobjc: table full", (uint64_t)t.used);
@@ -780,8 +783,20 @@ typedef double MX __attribute__((vector_size(16)));           /* one xmm registe
 struct MEnt { Class cls; SEL sel; IMP imp; unsigned long ep; int kind, ngp, nfp, rk; bool route; unsigned char ext[MS_GPR], blk[MS_GPR]; gfn f; const Sig* s; MEnt* next; };
 struct MIc { const MEnt* e; };                                /* recompile GMsgIC */
 static MEnt* MEB[MEB_N];
-static unsigned long M_EP;                                    /* send cache epoch (above) */
-static void m_flush() { __atomic_add_fetch(&M_EP, 1, __ATOMIC_ACQ_REL); }
+static unsigned long M_EP;                                    /* seqlock send cache epoch: even = quiescent, odd = mutation in progress */
+static pthread_mutex_t m_mut_mu = PTHREAD_MUTEX_INITIALIZER;  /* serializes runtime mutators so odd/even parity stays exact */
+static void m_flush() {                                       /* standalone invalidation (single-threaded init/registration): stays even */
+  GD_ASSERT(__atomic_add_fetch(&M_EP, 2, __ATOMIC_ACQ_REL) != 0, "gobjc: send cache epoch overflow");
+}
+static void m_mut_begin() {
+  pthread_mutex_lock(&m_mut_mu);
+  GD_ASSERT((__atomic_add_fetch(&M_EP, 1, __ATOMIC_ACQ_REL) & 1) == 1, "gobjc: send cache seqlock expected odd");
+}
+static void m_mut_end() {
+  unsigned long ep = __atomic_add_fetch(&M_EP, 1, __ATOMIC_ACQ_REL);
+  GD_ASSERT(ep != 0 && (ep & 1) == 0, "gobjc: send cache seqlock expected non-zero even");
+  pthread_mutex_unlock(&m_mut_mu);
+}
 /* the IMP objc_msgSend / objc_msgSendSuper2 would jump to for (receiver, sel): libobjc's objc_msgLookup* entry points run
    the same method-cache probe (and on a miss the same lookUpImpOrForward, +initialize and resolvers included) and return
    the IMP in r11 (forwarding: _objc_msgForward_impcache, never a cached entry's IMP); these local thunks give it the C ABI.
@@ -833,6 +848,7 @@ static bool m_typed(MEnt& e) {                                /* e.s as a typed 
   return true;
 }
 static void m_fill(MIc* ic, Class cls, SEL sel, IMP imp, unsigned long ep, int kind, gfn f, const Sig* s) {   /* intern and publish the site's entry (ep: M_EP before the lookup) */
+  if ((ep & 1) || ep != __atomic_load_n(&M_EP, __ATOMIC_ACQUIRE)) return;   /* seqlock: never cache an entry observed during or across a mutation */
   unsigned h = (unsigned)((((uint64_t)(uintptr_t)cls * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)(uintptr_t)sel ^ ((uint64_t)(uintptr_t)imp >> 4)) >> 20) & (MEB_N - 1);
   pthread_mutex_lock(&mu);
   MEnt* e = MEB[h];
@@ -952,7 +968,8 @@ static inline const MEnt* msg_guest(CPU* c, MIc* ic) {
   const MEnt* e = __atomic_load_n(&ic->e, __ATOMIC_ACQUIRE);
   uintptr_t x0 = (uintptr_t)c->X[0];
   if (!e || !x0 || (x0 & 1) || e->kind != MS_GUEST || (Class)(*(const uintptr_t*)x0 & objc_debug_isa_class_mask) != e->cls ||
-      e->sel != (SEL)(uintptr_t)c->X[1] || e->ep != __atomic_load_n(&M_EP, __ATOMIC_ACQUIRE) || gd_msglookup((id)x0, e->sel) != e->imp)
+      e->sel != (SEL)(uintptr_t)c->X[1] || e->ep != __atomic_load_n(&M_EP, __ATOMIC_ACQUIRE) ||
+      gd_msglookup((id)x0, e->sel) != e->imp || e->ep != __atomic_load_n(&M_EP, __ATOMIC_ACQUIRE))
     return nullptr;
   return e;
 }
@@ -972,7 +989,7 @@ static inline bool msg_fast(CPU* c, MIc* ic, int sup) {
   if (!e || e->cls != cls || e->sel != sel || e->ep != __atomic_load_n(&M_EP, __ATOMIC_ACQUIRE)) return false;
   IMP imp = sup == 0 ? gd_msglookup(self, sel) : sup == 2 ? gd_msglookup_super2((const objc_super*)(uintptr_t)x0, sel)
                      : class_getMethodImplementation(cls, sel);
-  if (imp != e->imp) return false;
+  if (imp != e->imp || e->ep != __atomic_load_n(&M_EP, __ATOMIC_ACQUIRE)) return false;
   c->X[0] = (uint64_t)(uintptr_t)self;
   if (e->kind == MS_GUEST) { e->f(c); return true; }
   TlsRestore g{tls_cur}; tls_cur = c;
@@ -1288,24 +1305,27 @@ static uint64_t imp_out(IMP p, const char* types, SEL sel) {
   }
   return code_to_guest(a, nullptr);
 }
-/* runtime changes that can retype a cached (class, selector, IMP): the send cache epoch moves after each (go::m_flush) */
+/* runtime changes that can retype a cached (class, selector, IMP): seqlock even->odd->even around each mutation (ObjCSendCache.tla) */
 static void sp_class_addMethod(CPU* c, int) {
+  go::m_mut_begin();
   RET(class_addMethod((Class)(uintptr_t)c->X[0], (SEL)(uintptr_t)c->X[1], go::imp_in(c->X[2], S(c->X[3]), (SEL)(uintptr_t)c->X[1]), S(c->X[3])));
-  go::m_flush();
+  go::m_mut_end();
 }
 static void sp_class_replaceMethod(CPU* c, int) {
   SEL sel = (SEL)(uintptr_t)c->X[1];
   Method m = class_getInstanceMethod((Class)(uintptr_t)c->X[0], sel);
   const char* t = m ? method_getTypeEncoding(m) : S(c->X[3]);
+  go::m_mut_begin();
   c->X[0] = imp_out(class_replaceMethod((Class)(uintptr_t)c->X[0], sel, go::imp_in(c->X[2], S(c->X[3]), sel), S(c->X[3])), t, sel);
-  go::m_flush();
+  go::m_mut_end();
 }
 static void sp_method_setImplementation(CPU* c, int) {
   Method m = (Method)(uintptr_t)c->X[0];
+  go::m_mut_begin();
   c->X[0] = imp_out(method_setImplementation(m, go::imp_in(c->X[1], method_getTypeEncoding(m), method_getName(m))), method_getTypeEncoding(m), method_getName(m));
-  go::m_flush();
+  go::m_mut_end();
 }
-static void sp_objc_disposeClassPair(CPU* c, int) { objc_disposeClassPair((Class)(uintptr_t)c->X[0]); go::m_flush(); }
+static void sp_objc_disposeClassPair(CPU* c, int) { go::m_mut_begin(); objc_disposeClassPair((Class)(uintptr_t)c->X[0]); go::m_mut_end(); }
 static void sp_imp_implementationWithBlock(CPU* c, int) {
   go::hostify_blk(c->X[0]);
   c->X[0] = imp_out(imp_implementationWithBlock((id)(uintptr_t)c->X[0]), nullptr, nullptr);

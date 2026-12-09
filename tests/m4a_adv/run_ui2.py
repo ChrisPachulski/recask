@@ -66,13 +66,17 @@ print("C import routes: %s" % _rt)
 _pre = [verdict(_res["exe"], c, "main") for c in PREFLIGHT]
 for _ln in _pre: print("pre-flight " + _ln)
 _pre_ok = all(_ln.startswith("LOUD-OK") for _ln in _pre)
-for _c in ROUTES: print("route      " + verdict(_res["exe"], _c, "main"))
+_routes = [verdict(_res["exe"], _c, "main") for _c in ROUTES]
+for _ln in _routes: print("route      " + _ln)
 _real = [c for c in MSG_CASES if _pre_ok] + [c for c in C_CASES if _rt[c].startswith(("GD_S(sp_ui_stop", "GD_UIU("))]
 print("real cases allowed to run: %s" % _real)
 _v = [verdict(_res["exe"], _c, _w) for _c in _real for _w in ("main", "ctor", "load")]
 for _ln in _v: print("real       " + _ln)
 _rc, _out, _last = run_case(_res["exe"], "ok", "main")
-print("ok         %s exit %d | stdout %r" % ("PASS" if _rc == 0 and "7-foundation ok" in _out else "FAIL", _rc, _out))
-_rc, _out, _last = run_case(_res["exe"], "none", "ctor")
-print("init-only, no case: exit %d | %s" % (_rc, _last[-160:]))
+_ok_pass = _rc == 0 and "7-foundation ok" in _out
+print("ok         %s exit %d | stdout %r" % ("PASS" if _ok_pass else "FAIL", _rc, _out))
+_irc, _iout, _ilast = run_case(_res["exe"], "none", "ctor")
+print("init-only, no case: exit %d | %s" % (_irc, _ilast[-160:]))
+_real_ok = len(_real) == len(MSG_CASES) + len(C_CASES) and all(_ln.startswith("LOUD-OK") for _ln in _v)
 print("RESULT: %d/%d real cases stopped loudly before the call" % (sum(_ln.startswith("LOUD-OK") for _ln in _v), len(_v)))
+sys.exit(0 if _pre_ok and all(_ln.startswith("LOUD-OK") for _ln in _routes) and _real_ok and _ok_pass and _irc == 0 else 1)

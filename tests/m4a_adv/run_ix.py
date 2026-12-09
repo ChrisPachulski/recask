@@ -24,7 +24,7 @@ LOUD = "indirect branch to a non-function"                             # dispatc
 LOUD_STUB = "neither a function start, an entry point nor a stub"       # a direct branch to a non-function
 LABELS = {"Lk_mid": ("_ka", 8), "Lj_c1": ("_fj", 40), "Lj_c2": ("_fj", 48), "Lj_c3": ("_fj", 56), "Lr_rs1": ("_fr", 28),
           "Lr_mid": ("_fr", 68)}                                      # interior labels: symbol + byte offset in ix_a.s
-TAB_RE = re.compile(r"^const uint64_t m0_a(\d+)\[\] = \{([^}]*)\};$", re.M)
+TAB_RE = re.compile(r"^(?:extern )?const (?:uint64_t m0_a|GPair m0_p)(\d+)\[\] = \{(.+)\};$", re.M)
 
 ###############
 # functions
@@ -64,7 +64,7 @@ def chunk_tables(out_dir: str) -> dict[int, list[int]]:
     """Image 0 chunk index -> its sorted lookup addresses, from the generated chunk sources."""
     tabs = {}
     for f in sorted(os.listdir(out_dir)):
-        if re.fullmatch(r"image0_\d+\.c", f):
+        if re.fullmatch(r"image0_\d+\.cc?", f):
             for j, body in TAB_RE.findall(open(os.path.join(out_dir, f)).read()):
                 tabs[int(j)] = [int(x, 16) for x in re.findall(r"0x([0-9a-f]+)ULL", body)]
     return tabs
@@ -115,7 +115,8 @@ _tabs = chunk_tables(os.path.join(BUILD, "gdyld"))
 _name = {a: n for n, a in _sym.items()}
 _where = {n: next((j for j, t in _tabs.items() if a in t), None) for n, a in list(_lab.items()) + [(s, _sym[s]) for s in ("_ka", "_fr", "_xb1", "_xb4", "_zz_last")]}
 print("chunk of each: %s" % _where)
-_xb4c = open(os.path.join(BUILD, "gdyld", "image0_%d.c" % _where["_xb4"])).read()
+_ext = "cc" if gdyld.CHUNK_CXX else "c"
+_xb4c = open(os.path.join(BUILD, "gdyld", "image0_%d.%s" % (_where["_xb4"], _ext))).read()
 print("xb4's chunk declares func_%x (ka, address-only use): %s; declares Lk_mid entry: %s" % (
     _sym["_ka"], "func_%x(" % _sym["_ka"] in _xb4c, "func_%x(" % _lab["Lk_mid"] in _xb4c))
 _ok = []
@@ -139,3 +140,4 @@ for _o, _w in _offs:
     _r = expect(_res["exe"], ["off", "%x" % _o], _w % _o if "%x" in _w else _w); _ok.append(_r[0]); print(_r[1])
 for _a in ("hdr", "data"): _r = expect(_res["exe"], [_a], "LOUD"); _ok.append(_r[0]); print(_r[1])
 print("RESULT: %d/%d as expected" % (sum(_ok), len(_ok)))
+sys.exit(0 if _ok and all(_ok) else 1)

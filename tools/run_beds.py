@@ -1,6 +1,6 @@
 """Runs the main bed list in parallel workers (GPU beds afterwards, one at a time), one log per bed, and prints each
 bed's exit, seconds and summary line. Extra beds (tools/beds_local.txt, optional) run after the
-built-in ones. Usage: run_beds.py [--jobs=N] [--log=<dir>] [bed names ...] (default: all, 4 jobs).
+built-in ones. Usage: run_beds.py [--fast] [--jobs=N] [--log=<dir>] [bed names ...] (default: all, 4 jobs).
 Every runner exits 1 when a case fails (sbt/gate.py; known gaps are listed in the runner); exit 1 if any bed exited nonzero."""
 ###############
 # imports and constants
@@ -11,10 +11,14 @@ import concurrent.futures, os, re, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
 PUBLIC_BEDS = [
+    ("static", ["tools/check_static.py"]),
     ("microtest_forms", ["sbt/microtest.py", "cases_m3a2_forms"]),                    # case sets split ~1526/1367/971/700
     ("microtest_core", ["sbt/microtest.py", "cases_scalar", "cases_neon", "cases_scalar_adv1", "cases_neon_adv1", "cases_neon_adv2"]),
     ("microtest_m45", ["sbt/microtest.py", "cases_m4a", "cases_m5a_fuse", "cases_m5a_adv1"]),
-    ("microtest_m67", ["sbt/microtest.py", "cases_m6c_adv_fp", "cases_m7a", "cases_m7b"]),
+    ("microtest_m67", ["sbt/microtest.py", "cases_m6c_adv_fp", "cases_m7a", "cases_m7b", "cases_coverage"]),
+    ("fuzz_lift", ["tools/fuzz_lift.py", "--count=256"]),
+    ("formal_z3", ["tests/formal/verify_lifter_z3.py"]),
+    ("formal_send_cache", ["tests/formal/verify_send_cache_model.py"]),
     ("check_ab_exit", ["tests/perf/check_ab_exit.py"]),
     ("m3a2_cf", ["sbt/cases_m3a2_cf.py"]),
     ("adv", ["tests/adv/run_adv.py"]),
@@ -37,7 +41,13 @@ PUBLIC_BEDS = [
     ("send_cache", ["tests/m7b/run_send_cache.py"]),
     ("heapguard", ["tests/heapguard/run_heapguard.py"]),
     ("abi", ["tests/abi/run_abi.py"]),
+    ("guestrt_layout", ["guestrt/verify_layout.py"]),
+    ("m4a_ix", ["tests/m4a_adv/run_ix.py"]),
+    ("m4a_ui2", ["tests/m4a_adv/run_ui2.py"]),
 ]
+FAST_BEDS = {"static", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
+             "fuzz_lift", "formal_z3", "formal_send_cache", "guestrt_layout", "m3a2_cf", "m6c_flags",
+             "fp16", "abi", "check_ab_exit"}   # fast inner loop (< 1 min)
 LOCAL_FILE = os.path.join(ROOT, "tools", "beds_local.txt")            # optional, one per line: cpu|gpu|after <name> <args ...>
 LOCAL = [l.split() for l in (open(LOCAL_FILE) if os.path.exists(LOCAL_FILE) else []) if l.strip() and not l.lstrip().startswith("#")]
 BEDS = PUBLIC_BEDS + [(r[1], r[2:]) for r in LOCAL if r[0] == "cpu"]
@@ -48,11 +58,12 @@ SUMMARY = re.compile(r"^gate:|summary|RESULT|ALL PASS|ALL \d+|failed|byte-identi
 ###############
 # functions
 ###############
-def options(argv: list[str]) -> tuple[int, str, list[str]]:
-    """(jobs, log dir, selected bed names) from the command line."""
+def options(argv: list[str]) -> tuple[int, str, list[str], bool]:
+    """(jobs, log dir, selected bed names, fast preset) from the command line."""
     jobs = next((int(a.split("=", 1)[1]) for a in argv if a.startswith("--jobs=")), 4)
-    log = next((a.split("=", 1)[1] for a in argv if a.startswith("--log=")), os.path.join(ROOT, "tests", "beds_logs"))
-    return jobs, log, [a for a in argv if not a.startswith("--")]
+    log = next((a.split("=", 1)[1]) for a in argv if a.startswith("--log=")) if any(a.startswith("--log=") for a in argv) else os.path.join(ROOT, "tests", "beds_logs")
+    fast = "--fast" in argv
+    return jobs, log, [a for a in argv if not a.startswith("--")], fast
 
 def run_one(name: str, args: list[str], log: str) -> tuple[str, int, float]:
     """(name, exit status, seconds) for one bed (plus its follow-on step), output in <log>/<name>.log."""
@@ -78,10 +89,10 @@ def run_all(beds: list, gpu: list, jobs: int, log: str) -> list[tuple[str, int, 
 ###############
 # run
 ###############
-JOBS, LOG, PICK = options(sys.argv[1:])
+JOBS, LOG, PICK, FAST = options(sys.argv[1:])
 os.makedirs(LOG, exist_ok=True)
-CPU_SEL = [b for b in BEDS if not PICK or b[0] in PICK]
-GPU_SEL = [b for b in GPU_BEDS if not PICK or b[0] in PICK]
+CPU_SEL = [b for b in BEDS if (not PICK and (not FAST or b[0] in FAST_BEDS)) or b[0] in PICK]
+GPU_SEL = [] if FAST and not PICK else [b for b in GPU_BEDS if not PICK or b[0] in PICK]
 T0 = time.time()
 RESULTS = run_all(CPU_SEL, GPU_SEL, JOBS, LOG)
 for _n, _rc, _s in RESULTS: print("%-18s exit %d %5.0f s | %s" % (_n, _rc, _s, summary_line(_n, LOG)))

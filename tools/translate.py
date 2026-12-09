@@ -26,7 +26,7 @@ def translate(exe: str, out: str, sdk: str, ui_guard: bool) -> dict:
         return gdyld.translate(exe, out, sdk, ui_guard=ui_guard)
     except (ValueError, OSError, LookupError, MemoryError) as e:
         if isinstance(e, (KeyError, IndexError)): raise                # a translator bug: keep the traceback
-        raise SystemExit("translate.py: %s: %s" % (type(e).__name__, str(e)[-2000:]))
+        raise SystemExit("translate.py: %s: %s" % (type(e).__name__, str(e)[-2000:])) from None
 
 ###############
 # run
