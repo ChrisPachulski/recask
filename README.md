@@ -29,7 +29,7 @@ In the code and these docs, the translated program is the guest and the Intel Ma
 - **Typed calls into macOS** — C functions the SDK declares are bridged with their prototypes' types; `printf` and `objc_msgSend` have hand-written bridges.
 - **Objective-C, blocks, Swift and C++** — guest classes join the host runtime, guest blocks become host blocks, Swift imports use swiftc's signatures, C++ exceptions unwind.
 - **Loud stops** — what a translation cannot run stops with a `FATAL:` line and exit status 70; the gaps that change output instead are in [docs/limits.md](docs/limits.md).
-- **Tested against native** — 36 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; unexpected mismatches fail. The adversarial runner records exact output for known ABI limitations.
+- **Tested against native** — 36 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; the ABI regressions require identical output and exit status.
 
 ## Install
 

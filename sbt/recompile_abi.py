@@ -260,10 +260,31 @@ def saved_by(ins: Any, d: int | None) -> int:
     names = [ins.reg_name(o.reg) for o in ins.operands if o.type == ARM64_OP_REG]
     return mask_of("gr_x" + r[1:] if r[0] == "x" else "gr_v" + r[1:] for r in names if r[0] in "xdq" and r[1:].isdigit()) & ABI_CS
 
-def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], insns: list, fstarts: set,
+def result_paths(sites: dict, edges: list, preds: list, kills: list, insns: list) -> list[tuple]:
+    """Trace each consumer back to producing calls, sharing paths across joins and loop iterations."""
+    if not sites: return []
+    links: dict[tuple, int] = {}
+    work = [(i, sites.get(i), ABI_NOT_OUT) for i, ins in enumerate(insns) if i in sites or ins.mnemonic == "ret"]
+    for i, ref in sites.items():
+        if not edges[i][1]: links[ref, None] = ABI_NOT_OUT  # tail call returns to our caller
+    seen: dict[tuple, int] = {}
+    while work:
+        i, consumer, mask = work.pop()
+        mask &= ~seen.get((i, consumer), 0)
+        if not mask: continue
+        seen[i, consumer] = seen.get((i, consumer), 0) | mask
+        for pred in preds[i]:
+            if edges[pred][1] and pred in sites:
+                key = (sites[pred], consumer)  # None denotes our own return
+                links[key] = links.get(key, 0) | mask
+            elif mask & ~kills[pred]:
+                work.append((pred, consumer, mask & ~kills[pred]))
+    return [(src, dst, mask) for (src, dst), mask in links.items()]
+
+def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], insns: list,
               noret: frozenset = frozenset(), brt: dict | None = None, sites: dict | None = None, blind: frozenset = frozenset(),
               rejoin: frozenset = frozenset()) -> tuple[dict[int, int], tuple[Any, ...], dict[int, int]]:
-    """({index of a direct call: mask of the ABI_NOT_OUT registers read after it}: the site reloads them all and the callee keeps every store at its returns, gdyld GDA_RET_<callee>; compiled code does this for an undefined value or a callee with its own convention, (reads, writes, calls, flat: no text sets x29, a frame record, and no branch lands inside the function but a closing br, the outliner's tail call through a register; the shape of a machine-outlined body), the unread prologue saves (saved_reads; none when a call is read past)): what gdyld abi_plan closes over the image's calls to tell which functions break the AAPCS64 register contract GD_ABI relies on, as machine-outlined bodies do: reads, the ABI_EXTRA registers live at the entry (read before written) or whose entry values a load takes back from their save slots (saved_reads); writes, the callee-saved registers written where no prologue save (saved_by, stored below the entry sp on every path there) came first; calls, [(sites[index], ABI_EXTRA registers that may still hold their entry values there and are not yet saved (owned), callee-saved registers saved on every path there)] per reached call or tail call site (sites: index -> ('d', callee) or ('g', GOT vmaddr)). Backward liveness over the lifted text (parts with locals): a read is a mention that is not an assignment (lift_neon's unused _d copy is none), a prologue save, or of a callee-saved register already saved on every path there (the function owns it; its reads past correlated branches the liveness cannot follow are its own), a text without `if (` kills what it assigns whole (a V register: all 16 bytes of its lanes), a call kills ABI_CLOBBER (what it reads is the callee's own entry check), a direct call into noret has no successor, and an exit or br keeps the results live (a br reaches its own decoded table's targets (brt: index -> target indices; else every case but the function start, a tail call that sets its own arguments), and an undecoded one (blind) has no successor here: a compiled jump table's targets read only what is defined at the br, never an entry value of ABI_EXTRA registers, and write callee-saved registers only after the prologue saves before it, while its edges to every word make every register look live and every save look skipped); a callee-saved register is not live at an exit, its value is not read there. Limits (tests/adv abi_brx, abi_psv): the call sites past an undecoded br are not in calls, so a callee breaking the contract there gives this function no RET or keep (the compiled jump tables found call only functions that keep it); and a read of a callee-saved register after its prologue save is not counted though it may still hold the entry value (a getter that saves x19 and returns it; compiled code reads a saved register only after writing it)."""
+    """Summarize entry reads, unsaved writes, call transfers, late reads and return paths for gdyld.abi_plan."""
     n = len(edges)
     texts: dict[int, str] = {}
     for i, t in parts:
@@ -296,7 +317,13 @@ def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], ins
             for s in succs[i]:
                 v = o if vals[s] is None else join(vals[s], o)
                 if v != vals[s]: vals[s] = v; work.append(s)
-    save_step, entry_step = lambda i, v: v | sv[i], lambda i, v: v & ~kl[i]
+    save_step = lambda i, v: v | sv[i]
+    # A stack restore can bring the incoming value back after a local write. An object load cannot.
+    restores = {i for i, ins in enumerate(insns) if anyw[i] & ABI_CS and ins.mnemonic.startswith("ld")
+                and any(o.type == ARM64_OP_MEM and ins.reg_name(o.mem.base) in ("sp", "fp", "x29") for o in ins.operands)}
+    def entry_step(i: int, v: int) -> int:
+        restored = anyw[i] & (saved[i] or 0) if i in restores else 0
+        return (v & ~kl[i]) | restored
     both, either = lambda a, b: a & b, lambda a, b: a | b
     saved: list[int | None] = [None] * n
     entry: list[int | None] = [None] * n                               # saved on every path; may still hold the entry value
@@ -305,13 +332,14 @@ def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], ins
     at_calls = [i for i, (_s, call) in enumerate(edges) if call and saved[i] is not None]
     for e in entries[1:]:                                              # a resume point is re-entered past one of the calls
         s = functools.reduce(both, (save_step(i, saved[i]) for i in at_calls), ABI_CS)
-        v = functools.reduce(either, (entry_step(i, entry[i]) for i in at_calls), 0)
+        v = functools.reduce(either, (entry_step(i, entry[i] or 0) for i in at_calls), 0)
+        if e not in rejoin: s, v = 0, REG_BITS  # an interior call starts with its caller's state
         se, ee = saved[e], entry[e]
         saved[e] = s if se is None else se & s
         entry[e] = v if ee is None else ee | v
     flow(saved, list(entries[1:]), save_step, both); flow(entry, list(entries[1:]), entry_step, either)
     raw = list(rd)
-    for i in range(n): rd[i] &= ~sv[i] & ~(ABI_CS & (saved[i] or 0))   # a function that saved a register owns it
+    for i in range(n): rd[i] &= ~sv[i]  # saving an entry value does not overwrite it
     exit_live = ABI_OUT & ~NZCV_BITS
     live, work = [0] * n, list(range(n))
     while work:
@@ -322,18 +350,30 @@ def abi_check(parts: list[tuple[int, str]], edges: list, entries: list[int], ins
         if v != live[i]: live[i] = v; work += preds[i]
     late = {}
     for i, (_succ, call) in enumerate(edges):
-        if call and insns[i].mnemonic == "bl" and insns[i].operands[0].imm in fstarts:
-            after = 0
+        if call:
+            # An undecoded local branch can bypass every apparent overwrite in this function.
+            after = ABI_NOT_OUT if blind else 0
             for s in succs[i]: after |= live[s]
             if after & ABI_NOT_OUT: late[i] = after & ABI_NOT_OUT
     wrote = 0
     for i in range(n):
         si = saved[i]
         if si is not None: wrote |= anyw[i] & ABI_CS & ~si
-    calls = [(r, (entry[i] or 0) & ABI_EXTRA & ~(saved[i] or 0), saved[i] or 0) for i, r in sorted((sites or {}).items()) if saved[i] is not None]
+    sites = sites or {}
+    inputs = ABI_EXTRA | ABI_NOT_OUT
+    calls = [(r, (entry[i] if entry[i] is not None else inputs) & inputs, saved[i] or 0)
+             for i, r in sorted(sites.items())]
+    incoming = 0
+    for e in entries:
+        if e not in rejoin: incoming |= live[e] & inputs
+    passed = 0
+    for i, ins in enumerate(insns):
+        if ins.mnemonic == "ret": passed |= (entry[i] or 0) & ABI_NOT_OUT
+    reads = [(sites[i], mask) for i, mask in late.items() if i in sites]
+    paths = result_paths(sites, edges, preds, kl, insns)
     unread, back = saved_reads(insns, succs, preds, entries, spd, sv, anyw, kl, raw, flow, rejoin, call_at)
     flat = not any(w >> LOCAL_BIT["gr_x29"] & 1 for w in anyw) and all(s == k + 1 for k, (succ, _c) in enumerate(edges) for s in succ if k + 1 < n or insns[k].mnemonic != "br")   # gdyld outlined_bodies
-    return late, (live[0] & ABI_EXTRA | back, wrote, calls, flat), ({} if late else unread)
+    return late, (incoming | back, wrote, calls, flat, reads, paths, passed), ({} if late else unread)
 
 def saved_reads(insns: list, succs: list, preds: list, entries: list[int], spd: list, sv: list, anyw: list, kl: list, raw: list,
                 flow: Any, rejoin: frozenset = frozenset(), call_at: list | None = None) -> tuple[dict[int, int], int]:
@@ -420,12 +460,15 @@ def place_edge_spills(parts: list[tuple[int, str]], spills: dict, insns: list, s
 def localize(parts: list[tuple[int, str]], edges: list, entries: list[int], regs: bool, insns: list, fstarts: set,
              blind: frozenset = frozenset(), abi: bool = False, noret: frozenset = frozenset(), brt: dict | None = None,
              sites: dict | None = None, rejoin: frozenset = frozenset()) -> tuple[str, str, dict | None]:
-    """(body, entry declarations, flag_facts) from (instruction index or -1, text) parts with SPILL / RELOAD / TAIL markers. regs: the guest registers, NZCV and V registers the text names become C locals; each SPILL (and each return) stores only the locals that may be dirty there (dirty_in, plus what the instruction itself wrote), its NZCV stores under the site's flag_wrap guard, each RELOAD reloads them all; else the text keeps c-> (the CPU struct is always current) and the markers vanish (flag_facts as for regs: what the function's callers and callees owe it). abi: the image may run under the AAPCS64 register contract (gdyld GD_ABI): the facts get 'abi_late' and 'abi_fn' (abi_check), and in a function with one entry the stores and reloads the contract makes unneeded go under !GD_ABI: a call stores ABI_IN, a return ABI_OUT, a reload after a call takes ABI_BACK (callee-saved registers keep their locals; caller-saved ones are undefined). A call site (sites: index -> ('d', callee) or ('g', GOT vmaddr)) also stores everything and reloads every caller-saved register when gdyld finds its callee breaks the contract or is a machine-outlined body (GDA_X_<callee>, GDA_G_<GOT>), and a direct call abi_check finds read after always does, its callee-saved registers aside (gdyld makes the callee's returns and tail calls store everything: GDA_RET_<callee>); a call reloads a callee-saved register only where its callee may leave it changed (GDA_O_<callee or GOT>, bit k for CS_ORDER[k]: gdyld abi_plan). A loop-entry edge store in a function with such a site or such returns (GDA_K_) stores everything too: a register set before the loop may reach one of them unchanged. Such a function, whose prologue saves stay (CSE_KEEP), also stores its dirty callee-saved registers at each return and tail call, which then hold its caller's values again: a caller that keeps guest state in the CPU struct (no locals: a HUGE_SWITCH function) reads its callee-saved registers there after the call, so no call may return with another function's values in them (sqlite3's yy_reduce over a by-shape outlined body's caller, sqlite3VdbeExec, in strip -x of the spread's sqlite3). Functions with resume points or extra entries keep every store and reload: the guest unwinder, setjmp and a return past a host call site read the CPU struct."""
+    """Localize CPU fields and guard spills and reloads with the linker's per-target register contract."""
+    # GDA_X/G widen direct/slot calls. GDA_RET publishes nonstandard results and GDA_O selects
+    # callee-saved reloads. GDA_K retains the caller's saves at loop entries and function exits.
+    # Resume and interior entry functions need full synchronization at every entry.
     parts = [(n, t.replace("return;", "GD_SPILLR return;") if "return;" in t else t) for n, t in parts]   # every exit but a tail call's
     lparts = [(n, REG_REF.sub(local_of, t.replace("flags_add(c, ", "flags_add_l(&c->NF,&c->ZF,&c->CF,&c->VF, "))
                    .replace("GD_SPW;", "c->SP=gr_sp; GD_SIGF;")) for n, t in parts]
-    late, fn, cse = abi_check(lparts, edges, entries, insns, fstarts, noret, brt, sites, blind, rejoin) if abi else ({}, None, {})
-    why = {"abi_late": {insns[i].operands[0].imm: m for i, m in late.items()}, "abi_fn": fn} if abi else {}
+    late, fn, cse = abi_check(lparts, edges, entries, insns, noret, brt, sites, blind, rejoin) if abi else ({}, None, {})
+    why = {"abi_fn": fn} if abi else {}
     if not regs: return ("\n".join(SPILL_MARK.sub("", t).replace(RELOAD, "").replace(TAIL, "return;") for _n, t in parts), "",
                          {**flag_facts(lparts, edges, entries, insns, fstarts, blind), **why})
     split = abi and len(entries) == 1

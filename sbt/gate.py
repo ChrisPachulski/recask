@@ -7,7 +7,7 @@ import sys
 
 TIMEOUT = -999                                                     # exit status the runners record for a timed-out run
 TIMEOUT_TEXT = "TIMEOUT\n"                                         # how stdout+exit text runners end a timed-out run
-PASS = {"MATCH", "LOUD-OK", "LIMIT", "LIMIT-FIXED", "PASS", "OK"}  # LIMIT: a listed limit that shows (docs/limits.md)
+PASS = {"MATCH", "LOUD-OK", "PASS", "OK"}
 
 ###############
 # functions

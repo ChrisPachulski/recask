@@ -1,6 +1,6 @@
 """Adversarial bed for gdyld: builds every tests/adv program for arm64 (guest) and x86_64 (oracle), records the
 native stdout+exit as expected output, translates each arm64 build with sbt/gdyld.py and diffs its stdout+exit
-against the oracle (MATCH; LIMIT for a case that shows a known limit and differs), checks that unsupported cases stop
+against the oracle (MATCH requires identical stdout and exit status), checks that unsupported cases stop
 loudly at link or run time (LOUD-OK), and probes the shared Apple-arm64 varargs core (sbt/gvarargs.h + sbt/gbridge.hpp sp_printf).
 """
 
@@ -61,37 +61,6 @@ LOUD = {                                                               # test ->
 DECODED = {                                                            # test -> (functions whose br must decode, ones that must stay undecoded)
     "cgoto": (["_run8", "_run11"], ["_run_raw", "_run_ptr"]),
     "cgoto_patch": (["_run_patch", "_run_word"], [])}
-LIMIT = {                                                              # test -> the known limit it shows (gdyld abi_plan, recompile abi_check: shapes no compiler emits)
-    "abi_keep": "a hand-written callee gives x2 and x9 back from save slots for its caller's next call, which no compiled function does",
-    "abi_back": "a hand-written function reads its caller's x19 after restoring it",
-    "abi_tail": "a hand-written callee sets x9 and d16 for its caller's next call past a tail call into a function that keeps AAPCS64",
-    "abi_fwd": "hand-written callees with the convention of machine-outlined bodies (abi_fwd_ol: the outlined copy)",
-    "abi_edge": "hand-written callees with the convention of machine-outlined bodies (abi_edge_ol: the outlined copy)",
-    "abi_join": "hand-written callees with the convention of machine-outlined bodies (abi_join_ol: the outlined copy)",
-    "abi_lpe": "a hand-written callee sets x2 for its caller's next call",
-    "abi_ind": "a caller reads past the results of a call through a pointer or a stub",
-    "abi_gcs": "an export another image calls through its GOT reads x19 at entry",
-    "abi_gcw": "an export another image calls through a wrapper reads x19 at entry",
-    "abi_bxs": "an export another image calls through a pointer reads x19 at entry",
-    "abi_swl": "an image without register facts is trusted not to read x9 a call before the one into it passed on",
-    "abi_swn": "an image without register facts is trusted not to read x9 at entry",
-    "abi_swo": "an image without register facts is trusted to keep x21",
-    "abi_objc": "a method only a relative method list reaches reads x19 at entry",
-    "abi_nzcv": "a method only a relative method list reaches reads NZCV at entry",
-    "abi_brx": "the call sites past an undecoded br give their function no ABI facts",
-    "abi_xent": "a call to an extra entry gets the primary entry's facts",
-    "abi_psv": "a read of a callee-saved register after its prologue save is not an entry read",
-    "abi_sjp": "setjmp called through a pointer leaves its return site no resume point"}
-# Exact, four-row signatures for the documented hand-assembly ABI gaps.
-# Any new difference, signal or missing output fails even for a listed case.
-LIMIT_ROWS = {
-    "keep": ["99 99"] * 4, "back": ["0 0"] * 4, "tail": ["0 0"] * 4, "fwd": ["7 0"] * 4,
-    "join": ["8 8 8", "8 8 9", "10 10 10", "10 10 11"], "lpe": ["8", "9", "10", "11"],
-    "ind": ["8 8 8", "9 9 9", "10 10 10", "11 11 11"], "gcs": ["0 0"] * 4,
-    "gcw": ["0"] * 4, "bxs": ["0"] * 4, "swl": ["0 0"] * 4, "swn": ["1"] * 4,
-    "swo": ["8", "9", "10", "11"], "objc": ["0"] * 4, "nzcv": ["0"] * 4,
-    "xent": ["11 0"] * 4, "psv": ["0"] * 4,
-}
 LC_ROUTINES_64, ROUTINES_SIZE = 0x1A, 72
 VA_CASES = [                                                           # (name, fmt, [(kind, C expr)]); kind d=double L=long double i=int p=ptr
     ("p12", "%d %u %ld %lld %c %f %e %g %s %x %hhd %zu",
@@ -151,6 +120,8 @@ def plan(root: str) -> dict[str, list[tuple[str, list[str], list[str]]]]:
                    + exe("abi_swo", ["abi_swo.c", lib("abi_swo", "swo")]),
         "abi_gcw": [(lib("abi_gcw", "gcw"), ["abi_gcs_lib.c"], iname("gcw"))] + exe("abi_gcw", ["abi_gcw.c", lib("abi_gcw", "gcw")]),
         "abi_bxs": [(lib("abi_bxs", "bxs"), ["abi_gcs_lib.c"], iname("bxs"))] + exe("abi_bxs", ["abi_bxs.c", lib("abi_bxs", "bxs")]),
+        "abi_dynamic": [(lib("abi_dynamic", "dyn"), ["abi_gcs_lib.c"], iname("dyn"))]
+                       + exe("abi_dynamic", ["abi_dynamic.c", lib("abi_dynamic", "dyn")]),
         "abi_lpe": exe("abi_lpe", ["abi_lpe.c"]),
         "abi_brx": exe("abi_brx", ["abi_brx.c"]),
         "abi_xent": exe("abi_xent", ["abi_xent.c"]),
@@ -310,7 +281,8 @@ def oracle(tests: dict[str, list[tuple[str, list[str], list[str]]]], sdk: str) -
             fh.write(out + "EXIT %d\n" % rc)
         side = translated(name, exe["arm64"], sdk, out + "EXIT %d\n" % rc) if not errs["arm64"] else ["translated BLOCKED: arm64 build failed"]
         VERDICTS.append((name, "BUILD-FAIL x86_64" if errs["x86_64"] else
-                         "ORACLE-TIMEOUT" if rc == 999 else side[0].split(None, 1)[1]))
+                         "ORACLE-TIMEOUT" if rc == 999 else
+                         "ORACLE-FAIL exit %d" % rc if name.startswith("abi_") and rc else side[0].split(None, 1)[1]))
         lines.append("%-22s x86 build %s | arm64 build %s (%s) | native exit %d, %d stdout lines | %s" % (
             name, "ok" if not errs["x86_64"] else "FAIL", "ok" if not errs["arm64"] else "FAIL",
             archs_of(exe["arm64"]), rc, out.count("\n"), side[0]))
@@ -338,18 +310,6 @@ def loud_status(name: str, got: str, want: str, rc: int, err: str) -> str:
             "translated LOUD-MISSING exit %d, stdout prefix ok %s, stderr %r" % (rc, prefix_ok, err[-200:]))
 
 
-def known_limit(name: str, got: str, want: str, err: str) -> bool:
-    """Accept only the documented failure signature after a successful reference run."""
-    if not want.endswith("EXIT 0\n"): return False
-    if name == "abi_sjp":
-        return got == "EXIT 70\n" and bool(re.fullmatch(
-            r"FATAL: non-local transfer found no owning frame on the main thread 0x[0-9a-f]+", err))
-    case = name.removeprefix("abi_")
-    if case not in LIMIT_ROWS: return False
-    expected = "".join("%s %d -> %s\n" % (case, i, row) for i, row in enumerate(LIMIT_ROWS[case], 1))
-    return got == expected + "EXIT 0\n"
-
-
 def translated(name: str, exe: str, sdk: str, want: str) -> list[str]:
     """Translate one arm64 program with gdyld, run it in the guest's run dir, diff stdout+exit with the oracle; LOUD tests must instead be refused by gdyld or stop at run time with the expected message."""
     out_dir = os.path.join(BUILD, "gdyld", name)
@@ -375,9 +335,6 @@ def translated(name: str, exe: str, sdk: str, want: str) -> list[str]:
     rc = int(got.rsplit("EXIT ", 1)[1]) if "EXIT " in got else 999
     status = ("translated TIMEOUT" if rc == 999 else
               loud_status(name, got, want, rc, err) if name in LOUD else
-              "translated DIFF " + first_diff(got, want) if name in LIMIT and got != want and not known_limit(name, got, want, err) else
-              ("translated LIMIT (%s; %s)" % (LIMIT[name], first_diff(got, want)) if got != want else
-               "translated LIMIT-FIXED (%s, yet it matches)" % LIMIT[name]) if name in LIMIT else
               "translated MATCH" if got == want else "translated DIFF " + first_diff(got, want))
     status = decode_status(name, res["report"]) or status
     return [status] + info + (["stderr: " + err[-300:]] if err else [])

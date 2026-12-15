@@ -42,7 +42,8 @@ The lifter finds instructions by recursive descent from the function's entry and
 A `br` through a jump table is decoded when the table's base, its entries and a bound on the index are proven on every path to it: the bound from a `cmp` and `b.hi`/`b.hs` (other instructions may sit between them, as clang 21 schedules a load there) or from an `and` mask, the base from straight-line code or, for a base set before a loop, by constant propagation over the function's control-flow graph.
 When an indirect branch inside the function cannot be decoded, every instruction word of the function is lifted instead, and the branch becomes a switch over all of their addresses.
 Such a function runs slower (an undecoded table in SQLite's bytecode loop made the whole shell 2.3 times slower), and the translation report names each one in a `WARNING: ... undecoded br` line.
-The return sites of `setjmp`-family calls and the C++ landing pads become resume points, where a function can be re-entered in the middle.
+Return sites of direct `setjmp`-family calls and C++ landing pads become resume points, where a function can be re-entered in the middle.
+When any guest image binds a `setjmp`-family import, Recask also preserves reachable indirect-call continuations across the image graph because the pointer can be passed between functions.
 The functions are written in chunks of 6000 instructions as `image<k>_<j>.cc`, or `.c` when `GDYLD_CHUNK_LANG` is set to anything but `c++`, plus `image<k>_t.c`, which maps guest addresses to the C functions.
 The lift runs in forked worker processes when more than one lift job is allowed (`GDYLD_LIFT_JOBS`) and the images have at least 16 chunks in all.
 An instruction with no lifter case is listed in the result and replaced by a call that stops the program if it runs; [lifter.md](lifter.md) shows how to add one.
@@ -50,9 +51,16 @@ An instruction with no lifter case is listed in the result and replaced by a cal
 
 Calls between lifted functions follow the AAPCS64 register contract wherever `gdyld` can show the code keeps it.
 A call then stores to the CPU struct only what a callee may read (x0-x8, x16, x17, fp, lr, sp, v0-v7 and the flags), a return stores the results (x0, x1, fp, sp and v0-v3), and after a call only x0, x1, v0-v3 and the flags are read back; the callee-saved registers x19-x28 and v8-v15 stay in C locals across the call.
-Machine-outlined code and hand-written assembly can break the contract, so the lifter records, for every function, the registers past the arguments it reads at entry and the callee-saved registers it leaves changed; a register its own prologue saved counts as the function's.
-`gdyld` closes those facts over the direct calls in each image and the calls between images. A call into a function that breaks the contract stores and reloads every register, and that function's returns store every register.
-A call after which the caller reads a register the call may have changed gets the same treatment.
+Hand-written assembly and machine-outlined code can pass private arguments and return values in other registers.
+The lifter tracks which entry values a function reads and which callee-saved registers it changes without saving them.
+A stack save leaves the incoming register live until an overwrite, and a stack restore may bring it back.
+The lifter also traces register use backward from a call or return to the preceding calls whose results can reach it.
+The linker propagates these requirements through direct calls, library bindings, wrappers and tail calls until the register masks stop changing.
+Calls with extra requirements publish dirty registers and reload caller-saved values. Their callees publish the requested results.
+The caller reloads a callee-saved register when the target can change it.
+
+Indirect calls with a proven constant target use that target's requirements. Writable pointer slots and unresolved branches use the combined requirements of potential guest targets.
+The analysis treats a guest image without register facts conservatively. It includes relative Objective-C method pointers in both the register and flag analyses.
 An image keeps full register sync at every call when one of its functions that breaks the contract can be reached through a pointer or an export (an indirect call cannot tell), when it links a Swift library (Swift passes self, errors and async contexts in x20, x21 and x22), or when `GDYLD_ABI=0` is set.
 Functions with resume points also keep every store and reload, so the C++ unwinder and `longjmp` find callee-saved registers in the CPU struct.
 The translation report has one `register contract` line per image.

@@ -196,10 +196,33 @@ def read_vm(img: dict, a: int, n: int, ptrs: bool = False) -> bytes | list | Non
     end = min(a + n, sect[2] + sect[3], syms[k] if k < len(syms) else a + n)
     return [img["rebase_at"].get(w) for w in range(a, end - 7, 8)]
 
+def relative_imps(img: dict) -> set[int]:
+    """Read small Objective-C method lists whose signed IMP offsets have no dyld rebases."""
+    targets: set[int] = set()
+    for _seg, name, addr, size, off, *_ in img["sects"]:
+        if name != "__objc_methlist": continue
+        data = img["data"][off:off + size]
+        pos = 0
+        while pos + 8 <= len(data):
+            flags, count = struct.unpack_from("<II", data, pos)
+            if not flags:  # alignment padding between lists
+                pos += 4
+                continue
+            stride = flags & 0xfffc
+            end = pos + 8 + count * stride
+            if stride < 12 or end > len(data): raise ValueError("invalid Objective-C method list")
+            if flags & 0x80000000:
+                for field in range(pos + 16, end, stride):
+                    delta = struct.unpack_from("<i", data, field)[0]
+                    if delta: targets.add(addr + field + delta)
+            pos = end
+    return targets
+
 def pointer_refs(img: dict) -> list[tuple[int, int]]:
-    """Sorted [lo, hi) ranges a code pointer may hold: every data rebase target, adr target and adrp page use (recompile.code_refs)."""
+    """Potential code pointers from data rebases, relative Objective-C methods and ADR/ADRP uses."""
     data = img["data"]
-    return sorted({(t, t + 1) for _a, t in img["rebases"]} | {r for a, n, o in code_sections(img) for r in R.code_refs(a, data[o:o + n])})
+    exact = relative_imps(img) | {t for _a, t in img["rebases"]}
+    return sorted({(t, t + 1) for t in exact} | {r for a, n, o in code_sections(img) for r in R.code_refs(a, data[o:o + n])})
 
 def address_taken(img: dict, refs: list, addrs: set) -> set:
     """The addresses among addrs that a pointer_refs range covers or an export names (callable from elsewhere than a direct branch)."""
@@ -283,37 +306,116 @@ def abi_returns(rows: list, late: set) -> set:
         if f not in out: out.add(f); work += sorted(tails.get(f, ()))
     return out
 
-def abi_plan(images: list, lifts: list) -> list[tuple[str, set, set, set, set, dict, str]]:
-    """Per image (why its code keeps full register sync, else ''; GDA_X_ callees; GDA_G_ GOT slots; GDA_RET_ functions; GDA_K_ functions: those storing every register at a return or at one of their call sites, whose prologue saves recompile saved_reads would drop stay; GDA_O_ masks; how many machine-outlined bodies and how found). A function breaks the AAPCS64 register contract when it reads registers no call passes (its entry's, and a callee's that may reach the call unchanged) or leaves callee-saved registers changed (its own writes before any save, and a callee's it saved nothing over), closed over the direct calls and tail calls of each image and the stub and GOT calls between images (recompile abi_check facts; a GOT bound into guest code calls that function). A GOT call passes on only what its callee leaves changed: an export that reads registers no call passes has a convention of its own (sp_chkstk's x9) or captures its caller's registers (the unwinder's unw_getcontext), which the site honours by storing everything (GDA_G_) and which its own image's callers cannot see (an export is address_taken). Calls into one store every register and reload every caller-saved one (callee-saved ones: GDA_O_ below), and its returns store every register, as do those of the direct callees some caller reads past the results of (abi_returns). An image keeps full sync when one of its own is reached through a pointer or an export (address_taken: an indirect call cannot tell), or when abi_ok says so. The GOT slots bound to FULL_SPILL host routines are GDA_G_ too. Machine-outlined bodies (outlined_bodies; how many and how found: the last item) have the only convention of their own compiled code has: one sets or keeps argument and scratch registers for its caller's next call, reads and writes its caller's callee-saved registers, and calls on. Each is a GDA_X_ callee and a GDA_RET_ function, so its call sites store every dirty register and reload every caller-saved one, and its returns and tail calls store everything dirty (without abi_returns' closure over its tail calls: their callees keep AAPCS64, and no caller counts on what they leave). GDA_O_ (by recompile.CS_ORDER bit, per function and GDA_G_ slot): the callee-saved registers a callee may leave changed, its closed writes; a call site reloads only these, a full site too. That is sound: under the contract a caller's callee-saved locals hold its values (recompile dirty_in keeps them dirty past the stores that skip them), and a callee that does not leave one changed returns with it as the caller had it, which the local holds (tests/adv abi_xcs, abi_lcs: a function deeper in the call sets it under a save and stores it at a full site of its own). One the callee leaves changed, its returns store (GDA_RET_), so the reload takes the value it left. A GDA_K_ function stores its callee-saved registers again at each exit (recompile localize): a caller that keeps guest state in the CPU struct reads them there. Limits (tests/adv LIMIT): a function with a convention of its own that is not a machine-outlined body (abi_keep, abi_back, abi_tail, abi_fwd, abi_edge, abi_join, abi_lpe, all hand-written; their _ol copies, the same shapes as outlined bodies, pass); a callee-saved register that an export reached through a stub, a GOT slot or a pointer reads at entry (abi_ind, abi_gcs, abi_gcw, abi_bxs); a function only a relative method list reaches (abi_objc, abi_nzcv); an image without register facts (abi_ok), trusted to AAPCS64 at its entries as a host library is (abi_swl, abi_swn, abi_swo); a direct call to an extra entry point, whose facts are its function's primary entry's (abi_xent)."""
-    at = lambda k, a: a - images[k]["vm_base"] + images[k]["load"]     # absolute guest address
-    fns = {at(k, a): (k, a, f) for k, li in enumerate(lifts) for a, f in li["abi_fn"].items()}
-    ins, outs = {g: f[0] for g, (_k, _a, f) in fns.items()}, {g: f[1] for g, (_k, _a, f) in fns.items()}
-    calls = {g: [(at(k, r[1]), e, s) if r[0] == "d" else (images[k]["gbinds"].get(r[1]), 0, s) for r, e, s in f[2]] for g, (k, _a, f) in fns.items()}
-    users: dict[int, list[int]] = {}
-    for g, cs in calls.items():
-        for t, _e, _s in cs: users.setdefault(t, []).append(g)
-    work = list(fns)
+def abi_slots(img: dict, li: dict) -> dict[int, int]:
+    """Resolve stable guest slots. Mutable pointers and Objective-C sends have dynamic targets."""
+    used = {ref[1] for facts in li["abi_fn"].values() for ref, _, _ in facts[2] if ref[0] == "g"}
+    native = {a for a, _, name, _, _ in img["binds"] if name not in MSG_SENDS}
+    stable = [(base, base + size) for seg, base, size, _, _ in img["segs"]
+              if seg in img["ro_segs"] or seg in img["fixed_segs"]]
+    result = {}
+    for slot in used:
+        if any(lo <= slot < hi for lo, hi in stable):
+            if slot in img["gbinds"]:
+                result[slot] = img["gbinds"][slot]
+                continue
+            if slot in native: continue
+        result[slot] = 0
+    return result
+
+def register_flow(images: list, lifts: list, slots: list[dict]) -> tuple[dict, dict, dict]:
+    """Close entry reads, unsaved writes and result demands over guest calls and forwarding paths."""
+    # Guest addresses identify functions across images. Zero represents an unresolved indirect target.
+    # "in" propagates a callee's entry reads up to callers. "out" propagates unsaved writes.
+    # "need" flows backwards from a use to the call that must publish a nonstandard result.
+    # A preserved result is also an input, so these equations must converge together.
+    values: dict[tuple[str, int], int] = {}
+    edges: dict[tuple[str, int], list[tuple[tuple[str, int], int]]] = {}
+    scratch, inputs = R.ABI_NOT_OUT, R.ABI_EXTRA | R.ABI_NOT_OUT
+    def connect(src: tuple[str, int], dst: tuple[str, int], mask: int) -> None:
+        if mask: edges.setdefault(src, []).append((dst, mask))
+    def seed(key: tuple[str, int], mask: int) -> None:
+        if mask: values[key] = values.get(key, 0) | mask
+    for img, li, bindings in zip(images, lifts, slots):
+        slide = img["load"] - img["vm_base"]
+        def target(ref: tuple, bindings: dict = bindings, slide: int = slide) -> int | None:
+            if ref[0] == "d": return ref[1] + slide
+            if ref[0] == "i": return 0
+            return bindings.get(ref[1])  # native calls have no guest register summary
+        if abi_ok(img):
+            # No register analysis for Swift. Exports may use private inputs or change saved registers.
+            for a in set(img["fstarts"]) | li["flag_extra"]:
+                seed(("in", a + slide), inputs)
+                seed(("out", a + slide), R.ABI_CS)
+            seed(("in", 0), inputs)
+            seed(("out", 0), R.ABI_CS)
+        for a, (reads, writes, calls, _flat, late, paths, passed) in li["abi_fn"].items():
+            g = a + slide
+            seed(("in", g), reads)
+            seed(("out", g), writes)
+            connect(("need", g), ("in", g), passed)
+            if a in li["abi_taken"]:
+                connect(("in", g), ("in", 0), inputs)
+                connect(("out", g), ("out", 0), R.ABI_CS)
+                connect(("need", 0), ("need", g), scratch)
+            for ref, entry, saved in calls:
+                callee = target(ref)
+                if callee is None: continue
+                connect(("in", callee), ("in", g), entry)
+                connect(("out", callee), ("out", g), R.ABI_CS & ~saved)
+            for ref, mask in late:
+                producer = target(ref)
+                if producer is not None: seed(("need", producer), mask)
+            for src, dst, mask in paths:
+                producer = target(src)
+                if producer is None: continue
+                if dst is None:
+                    connect(("need", g), ("need", producer), mask)
+                else:
+                    consumer = target(dst)
+                    if consumer is not None: connect(("in", consumer), ("need", producer), mask)
+    work = list(values)
     while work:
-        g = work.pop()
-        i, o = ins[g], outs[g]
-        for t, e, s in calls[g]:
-            if t in ins: i |= ins[t] & e; o |= outs[t] & ~s
-        if (i, o) != (ins[g], outs[g]): ins[g], outs[g] = i, o; work += users.get(g, [])
+        key = work.pop()
+        for dest, mask in edges.get(key, ()):
+            extra = values[key] & mask & ~values.get(dest, 0)
+            if extra:
+                seed(dest, extra)
+                work.append(dest)
+    def masks(kind: str) -> dict[int, int]:
+        return {g: m for (what, g), m in values.items() if what == kind}
+    return masks("in"), masks("out"), masks("need")
+
+def abi_plan(images: list, lifts: list) -> list[tuple[str, set, set, set, set, dict, str]]:
+    """Select full call, return and save sites from the closed register demands of each image."""
+    slots = [abi_slots(img, li) for img, li in zip(images, lifts)]
+    ins, outs, needs = register_flow(images, lifts, slots)
+    def wide(g: int) -> bool:
+        return bool(ins.get(g, 0) & R.ABI_EXTRA or outs.get(g) or needs.get(g))
     plan = []
-    for k, (img, li) in enumerate(zip(images, lifts)):
-        bad = {a for g, (j, a, _f) in fns.items() if j == k and (ins[g] or outs[g])}
-        say = lambda a, k=k: "0x%x %s" % (a, " and ".join(p for p in ("reads %s at entry" % R.reg_names(ins[at(k, a)]) if ins[at(k, a)] else "",
-                                                               "leaves %s changed" % R.reg_names(outs[at(k, a)]) if outs[at(k, a)] else "") if p))
+    for img, li, bindings in zip(images, lifts, slots):
+        slide = img["load"] - img["vm_base"]
+        fns = li["abi_fn"]
+        # A demanded extra result requires a store at return and a reload in its caller.
+        # This alone does not invalidate the contract for other functions in the image.
+        bad = {a for a in fns if ins.get(a + slide, 0) & R.ABI_EXTRA or outs.get(a + slide)}
         taken = sorted(bad & li["abi_taken"])
-        why = abi_ok(img) or ("%s, and a pointer or an export reaches it%s" % (say(taken[0]), " (%d more)" % (len(taken) - 1) if len(taken) > 1 else "")
-                              if taken else "")
+        why = abi_ok(img)
+        if taken:
+            a = taken[0]
+            reason = " and ".join(p for p in (
+                "reads %s at entry" % R.reg_names(ins[a + slide] & R.ABI_EXTRA) if ins.get(a + slide, 0) & R.ABI_EXTRA else "",
+                "leaves %s changed" % R.reg_names(outs[a + slide]) if outs.get(a + slide) else "") if p)
+            why = "0x%x %s, and a pointer or an export reaches it" % (a, reason)
         how, ol = outlined_bodies(img, li)
-        xd = bad | ol
-        xg = {s for s, t in img["gbinds"].items() if t in fns and fns[t][2][0] & R.ABI_NOT_IN or outs.get(t)} | full_gots(img)
-        rets = abi_returns(li["flags"], li["abi_late"] | {a for a in bad if outs[at(k, a)]}) | ol
-        keep = rets | {a for _g, (j, a, f) in fns.items() if j == k and any(r[1] in (xd if r[0] == "d" else xg) for r, _e, _s in f[2])}
-        ocs = {a: R.cs_compact(outs[g]) for g, (j, a, _f) in fns.items() if j == k and outs[g]}
-        ocs.update({s: R.cs_compact(outs[t]) for s, t in img["gbinds"].items() if s in xg and outs.get(t)})
+        demanded = {a for a in fns if needs.get(a + slide)}
+        xd = bad | demanded | ol
+        xg = {s for s, t in bindings.items() if wide(t)} | full_gots(img)
+        if wide(0): xg.add(0)  # unresolved BLR / BR has no GOT slot
+        rets = abi_returns(li["flags"], demanded | {a for a in bad if outs.get(a + slide)}) | ol
+        keep = rets | {a for a, f in fns.items() if any(r[1] in (xd if r[0] == "d" else xg) for r, _e, _s in f[2])}
+        ocs = {a: R.cs_compact(outs[a + slide]) for a in fns if outs.get(a + slide)}
+        ocs.update({s: R.cs_compact(outs[t]) for s, t in bindings.items() if s in xg and outs.get(t)})
+        if outs.get(0): ocs[0] = R.cs_compact(outs[0])
         plan.append((why, xd, xg, rets, keep, ocs, "%d %s" % (len(ol), how)))
     return plan
 
@@ -404,6 +506,12 @@ def function_source(img: dict, k: int, lift: Any, entries: dict, cxx: bool, sc: 
     """function_sources' tuple for the one function at start (insns: its capstone instructions; sc: source_context)."""
     fset, sj, pads, intr = sc["fset"], sc["sj"], sc["pads"], sc["intr"]
     rp, ents = resume_points(insns, pads.get(start, []), sj), entries.get(start, [])
+    if img.get("indirect_setjmp") and any(i.mnemonic == "blr" for i in insns):
+        # The pointer can be passed across functions and images. Never add roots in unreachable data.
+        read = functools.partial(read_vm, img)
+        reached, _, _ = R.reach(insns, [start, *rp, *ents], read, True)
+        rp = sorted(set(rp) | {i.address + 4 for i in insns if i.mnemonic == "blr" and i.address in reached
+                               and i.address + 4 in reached})
     roots = rp + [e for e in ents if e not in rp]                      # resume points first: gd_eh_run searches only those
     if start in intr:
         if ents: raise LookupError("%s: branch into the interior of intrinsic 0x%x" % (img["path"], start))
@@ -455,13 +563,13 @@ def write_chunk(out_dir: str, k: int, j: int, text: str, addrs: list) -> list[tu
     return [(path, j, addrs)]
 
 def write_chunks(out_dir: str, k: int, sources: Any, emit: Any) -> tuple[list, dict]:
-    """Stream function_sources tuples into chunk files of CHUNK_INSNS instructions as they fill (one chunk in memory), each with its C++ wrapper unit image<k>_<j>_eh.cpp when it has resumable functions; emit(index, sources, addresses) -> chunk text, '' for no file. Returns ([(path, index, addresses)], {'unsupported', 'instructions', 'resumable', 'flags': [(addresses defined, flag facts)] of every function with a non-empty or unknown flag_facts, 'eh_units': wrapper unit paths, 'abi_fn': {function start: recompile abi_check facts}, 'abi_late': direct callees whose callers read registers past their results})."""
+    """Stream function_sources tuples into chunk files of CHUNK_INSNS instructions as they fill (one chunk in memory), each with its C++ wrapper unit image<k>_<j>_eh.cpp when it has resumable functions; emit(index, sources, addresses) -> chunk text, '' for no file. Returns ([(path, index, addresses)], {'unsupported', 'instructions', 'resumable', 'flags': [(addresses defined, flag facts)] of every function with a non-empty or unknown flag_facts, 'eh_units': wrapper unit paths, 'abi_fn': register facts for each callable entry})."""
     out, cur, addrs, ehs, n, j = [], [], [], [], 0, 0
-    tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}, "abi_late": set()}
+    tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}}
     for ads, src, ni, uns, res, fc, eh in sources:
         cur.append(src); addrs += ads; n += ni; ehs += [eh] if eh else []
         tot["unsupported"] += uns; tot["instructions"] += ni; tot["resumable"] += res
-        if fc and "abi_fn" in fc: tot["abi_fn"][ads[0]] = fc.pop("abi_fn"); tot["abi_late"] |= set(fc.pop("abi_late"))
+        if fc and "abi_fn" in fc: tot["abi_fn"].update(dict.fromkeys(ads, fc.pop("abi_fn")))
         if fc is None or any(fc.values()): tot["flags"].append((ads, fc))   # absent: no NZCV use crosses anything
         if n >= CHUNK_INSNS:
             out += write_chunk(out_dir, k, j, emit(j, cur, addrs), addrs); tot["eh_units"] += write_eh(out_dir, k, j, ehs)
@@ -612,14 +720,14 @@ def lift_chunk(img: dict, k: int, out_dir: str, pre: dict, sc: dict, j: int, rec
     """Chunk j of image k from its function records (function_plan): writes it and its C++ wrapper unit as write_chunks would; ([(path, j, addresses)] or [], totals as write_chunks')."""
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True; md.skipdata = True   # macho.iter_functions' decoder
     cur, addrs, ehs = [], [], []
-    tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}, "abi_late": set()}
+    tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}}
     for s, e, o in recs:
         insns = list(md.disasm(img["data"][o:o + e - s], s))
         if len(insns) != (e - s) // 4: raise ValueError("%s: function 0x%x decoded to %d items, planned %d" % (img["path"], s, len(insns), (e - s) // 4))
         ads, src, ni, uns, res, fc, eh = function_source(img, k, pre["lift"], pre["ents"], CHUNK_CXX, sc, s, insns)
         cur.append(src); addrs += ads; ehs += [eh] if eh else []
         tot["unsupported"] += uns; tot["instructions"] += ni; tot["resumable"] += res
-        if fc and "abi_fn" in fc: tot["abi_fn"][ads[0]] = fc.pop("abi_fn"); tot["abi_late"] |= set(fc.pop("abi_late"))
+        if fc and "abi_fn" in fc: tot["abi_fn"].update(dict.fromkeys(ads, fc.pop("abi_fn")))
         if fc is None or any(fc.values()): tot["flags"].append((ads, fc))   # absent: no NZCV use crosses anything
     tot["eh_units"] += write_eh(out_dir, k, j, ehs)
     return write_chunk(out_dir, k, j, chunk_text(img, k, j, cur, addrs, cxx=CHUNK_CXX), addrs), tot
@@ -628,8 +736,7 @@ def merge_totals(parts: list[dict]) -> dict:
     """write_chunks' totals from per-chunk totals, in chunk order."""
     return {"unsupported": [u for p in parts for u in p["unsupported"]], "instructions": sum(p["instructions"] for p in parts),
             "resumable": sum(p["resumable"] for p in parts), "flags": [f for p in parts for f in p["flags"]],
-            "eh_units": [u for p in parts for u in p["eh_units"]], "abi_fn": {a: f for p in parts for a, f in p["abi_fn"].items()},
-            "abi_late": {a for p in parts for a in p["abi_late"]}}
+            "eh_units": [u for p in parts for u in p["eh_units"]], "abi_fn": {a: f for p in parts for a, f in p["abi_fn"].items()}}
 
 def lift_task(ctx: dict, task: tuple[int, int, int]) -> tuple[list, list, int, int]:
     """Worker: chunks [j0, j1) of image k -> (chunk rows, per-chunk totals, pid, this worker's peak RSS bytes)."""
@@ -1083,6 +1190,9 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     host_files = images[0]["host_files"]
     v8 = v8_libs(host_files)
     flats, host_binds, report = link(images)
+    # Even a slot used by an import stub may also be read as a function pointer.
+    if any(n in SETJMP for _, (_, n), _, _ in host_binds):
+        for img in images: img["indirect_setjmp"] = True
     report += ["host image %s -> %s (x86_64 slice)" % (n, p) for n, p in sorted(host_files.items())]
     gen = os.path.join(out_dir, "gen")
     v8guests = [img["path"] for img in images if any(d[0] == "host" and d[1] in v8 for d in img["resolved"])]

@@ -1,8 +1,7 @@
 /* Register contract, a loop entry's store: _call_loop9 sets x9, which no call passes, before a loop that calls _OUTLINED_FUNCTION_0 and then
    _OUTLINED_FUNCTION_1, which reads it at entry (outside the contract). The loop's entry edge stores what the loop never writes once, and the calls
    in it count on that: under the contract the edge must store every register a later call or return would, x9 included.
-   This copy names the helpers as the machine outliner names its bodies (_OUTLINED_FUNCTION_<n>), the only
-   functions compiled code gives such a convention; abi_edge keeps the hand-written names (a LIMIT). */
+   This variant uses machine-outlined names. Both it and abi_edge must match the native reference. */
 #include <stdio.h>
 #ifdef __aarch64__
 long call_loop9(long);

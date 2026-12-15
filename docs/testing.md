@@ -17,7 +17,7 @@ sbtenv/bin/python tools/run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [be
 
 With no names it runs every bed, 4 at a time (`--jobs`), and writes one log per bed to `tests/beds_logs/` (`--log`). `--fast` runs the static gate, all four batched instruction microtest beds, and the fast control-flow/flags/FP16/ABI/portable-bundle/gate beds. `--asan` runs the 14 ASan-compatible host-runtime beds under `GDYLD_SANITIZE=asan` with `ASAN_OPTIONS=handle_sigbus=0`.
 Unknown options and bed names, empty selections and conflicting presets fail before any bed starts. It prints one line per bed (name, exit status, seconds, and the last line of its log that looks like a summary), then a total line that lists the beds that exited nonzero.
-The shared gate rejects duplicate identifiers and empty result sets. The adversarial bed accepts only listed ABI output signatures or a matching reference result. Missing probe rows and abnormal probe exits fail the bed. `run_beds.py` exits 1 when any bed does. A case passes on MATCH, LOUD-OK, LIMIT, LIMIT-FIXED, PASS or OK; a run that timed out never matches, even when the native run timed out too. Each bed ends with a `gate:` line naming what failed (`sbt/gate.py`).
+The shared gate rejects duplicate identifiers and empty result sets. Every ABI program in the adversarial bed must match the native reference. The gate rejects the retired `LIMIT` and `LIMIT-FIXED` verdicts. Missing probe rows and abnormal probe exits fail the bed. `run_beds.py` exits 1 when any bed does. A case passes on MATCH, LOUD-OK, PASS or OK; a run that timed out never matches, even when the native run timed out too. Each bed ends with a `gate:` line naming what failed (`sbt/gate.py`).
 
 | Bed | Runner | What it checks |
 |---|---|---|
@@ -50,6 +50,12 @@ The shared gate rejects duplicate identifiers and empty result sets. The adversa
 | `guestrt_layout` | `guestrt/verify_layout.py` | Verifies all 50 `sizeof`/`alignof`/`offsetof` libc++ layout probes and `std::string` long-flag disassembly match between the host SDK and `guestrt/lib`. |
 | `m4a_ix` | `tests/m4a_adv/run_ix.py` | Interior entry points, sorted chunk lookup tables, cross-chunk declarations, and `dlsym` calls into the main image. |
 | `m4a_ui2` | `tests/m4a_adv/run_ui2.py` | Additional UI-guard routes including stops inside `+load` and constructors under `GDYLD_INIT_ONLY`. |
+
+## Register and control-flow regressions
+
+Run `sbtenv/bin/python tests/adv/run_adv.py abi_dynamic abi_ind abi_sjp abi_objc abi_nzcv` for a focused check or `sbtenv/bin/python tools/run_beds.py adv` for the complete set.
+The fixtures include hand-written arm64 callers and callees with native C references. They check register forwarding at joins, loop and tail edges, cross-library calls, relative Objective-C methods, interior entries and an indirect `setjmp`.
+The dynamic test passes a callee-saved register through a writable function pointer and through an indirect tail branch. These use the default translation settings.
 
 ## Swift performance measurement
 

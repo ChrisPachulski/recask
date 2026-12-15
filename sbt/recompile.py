@@ -16,7 +16,8 @@ import lift_scalar
 import lift_neon
 from recompile_cf import (BRANCH_IMM as BRANCH_IMM, DATA_MNEMONIC, code_refs as code_refs,
                           const_val, find_def, jump_edges, reach as reach, table_load, xname)
-from recompile_abi import (ABI_NOT_IN as ABI_NOT_IN, CS_ORDER as CS_ORDER, cs_compact as cs_compact,
+from recompile_abi import (ABI_NOT_IN as ABI_NOT_IN, ABI_EXTRA as ABI_EXTRA, ABI_NOT_OUT as ABI_NOT_OUT, ABI_CS as ABI_CS,
+                           CS_ORDER as CS_ORDER, cs_compact as cs_compact,
                            flag_facts as flag_facts, flag_wrap as flag_wrap, flow_edges,
                            localize as localize, reg_names as reg_names)
 
@@ -640,6 +641,7 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
     icall = "GD_ICALL(_t);" if ic else "dispatch(c, _t);"
     reached, brs, fallback = reach(insns, [insns[0].address] + list(resume or []), read, inside, refs)
     joins = jump_edges(insns) | set(resume or []) | {t for _k, ts in brs.values() for t in ts}   # where another path may enter
+    call_joins = joins | {i.address + 4 for i in insns if i.mnemonic in ("bl", "blr")}
     fz, fused = None, False                                            # flag_capture state reaching this instruction on its one path
     pos = {ins.address: n for n, ins in enumerate(insns)}
     jtab = {} if fallback else {jl: (pos[a], tg) for a, (kd, tg) in brs.items() if kd in ("table", "label")
@@ -705,7 +707,8 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
                 k, i, w = reg_parts(ins.reg_name(ins.operands[0].reg))
                 g = got_load(insns, n, xname(ins.reg_name(ins.operands[0].reg)), joins)
                 mk = msg.get(g) if msg else None
-                if g is not None: sites[n] = ("g", g)
+                target = const_val(insns, n, xname(ins.reg_name(ins.operands[0].reg)), call_joins)
+                sites[n] = ("d", target) if target in fstarts else ("g", g) if g is not None else ("i", 0)
                 body.append((n, "  { uint64_t _t = %s; c->X[30] = 0x%xULL + GUEST_BASE; %s%s } GD_RC(0x%xULL)%s" % (
                     rd(k, i, 64), ins.address + 4, SPILL, icall if mk is None else icall_of(mk), ins.address + 4, RELOAD)))
             elif n in shared:                                          # gd_jx and the register hold what the first br switches on
@@ -716,6 +719,9 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
                 g = got_load(insns, n, xname(ins.reg_name(ins.operands[0].reg)), joins)
                 mk = msg.get(g) if msg else None
                 if g is not None: sites[n] = ("g", g)
+                elif brs.get(ins.address, ("undecoded", ()))[0] not in ("table", "const"):
+                    target = const_val(insns, n, xname(ins.reg_name(ins.operands[0].reg)), call_joins)
+                    sites[n] = ("d", target) if target in fstarts else ("i", 0)
                 chk = n in jbr and brs[ins.address][0] == "label"                                                       # a word that may be rewritten: its label while it holds it
                 arm = "case %d: if (_t == 0x%xULL + GUEST_BASE) goto L_%x ; break;" if chk else "case %d: goto L_%x ;"  # else gd_ijump
                 dense = "" if n not in jbr else " switch (gd_jx) { %s default: break; }" % " ".join(

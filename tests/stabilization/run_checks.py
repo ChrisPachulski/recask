@@ -94,6 +94,8 @@ def checks(tmp: Path) -> None:
     """Run regressions in an isolated directory."""
     assert gate_status([("x", "FAIL"), ("x", "PASS")]) == 1
     assert gate_status([("x", "PASS")]) == 0
+    for old in ("LIMIT", "LIMIT-FIXED"):
+        assert gate_status([("abi", old)]) == 1
     state = ([0] * 31, 0, 0, [(0, 0)] * 32, b"")
     changed = (*state[:3], [(1, 0)] + state[3][1:], b"")
     assert cases_fp16.CASES and all(not gate.diff_case(c, state, changed)[0] for c in cases_fp16.CASES)
