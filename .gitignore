@@ -20,3 +20,18 @@ tools/protected_ranges.txt
 sbt/swift_sigs.json
 guestrt/src/
 examples/*/work/
+
+# Local planning and implementation records
+.planning/
+plans/
+docs/plans/
+PLAN.md
+*-PLAN.md
+*-GOAL*.md
+*RESEARCH*.md
+*DISCUSSION-LOG*.md
+*CONTEXT*.md
+implementation-notes.md
+SPEC.md
+REVIEW.md
+VERIFICATION.md
