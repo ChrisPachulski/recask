@@ -58,7 +58,7 @@ The library function documents this switch as a runner option for windowed and G
 
 - **Portable images** — Recask chooses a single directory using the first image. It searches the bundle’s `Contents/Resources/recask` directory, then beside the executable, then the recorded build path. Missing, truncated, oversized or mismatched files stop execution before initialization. Keep the complete image set with its executable. Regenerate older builds before using the new runtime headers.
 - **Application packaging** — choose an unused output path and keep the input, output and optional `--work` directory separate. An explicit work directory keeps a fresh `build-*` subdirectory for each invocation. Recask copies only images listed by that translation. It stages the app beside its destination, signs and verifies it unless `--no-sign` is set, and refuses to replace an existing destination.
-- **Fixed addresses.** `translated` maps the guest images from `0x200000000`, the C++ runtime at `0x400000000` to `0x420000000`, and the import slots at `0x1F0000000`; if any of that address space is taken, it stops with `FATAL: guest region is not free at 0x...`.
+- **Fixed addresses.** Guest images start at `0x200000000` by default and `0x240000000` under ASan. The C++ runtime uses `0x400000000` to `0x420000000` and import slots start at `0x1F0000000`. If any required range is occupied, execution stops with `FATAL: guest region is not free at 0x...`.
 - **CPU extensions.** The lifted code is compiled with `-mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mf16c -maes -mpclmul`.
 - **Stacks.** The guest main thread gets an 8 MB stack, and `translated` is linked with a 512 MB main-thread stack.
 

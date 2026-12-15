@@ -77,6 +77,12 @@ def verdict(name: str) -> str:
                                                                   len(res["unsupported"]))
     got = run_exe(res["exe"])
     save(out, "translated", got)
+    if gdyld.SANITIZE == "asan" and name in ("t06_twoimage", "t17_categories"):
+        # A fixed guest address can collide only on some launches. Require every run to match.
+        for attempt in range(1, 21):
+            if not gate.same(got, oracle[0]): break
+            got = run_exe(res["exe"])
+            if not gate.same(got, oracle[0]): save(out, "translated_%d" % attempt, got)
     if name in LOUD:
         ok = got[0] != 0 and LOUD[name] in got[2]
         return "%s exit %d | %s\n  translated stderr tail: %s" % ("LOUD-OK" if ok else "LOUD-MISSING", got[0], info, got[2].strip()[-600:])

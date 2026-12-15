@@ -13,7 +13,7 @@ An image that links `libobjc` and none of those gets the guest `libc++abi` as an
 Other dependencies are found through `@rpath` (the `LC_RPATH` entries of the load chain, innermost first), `@loader_path` and `@executable_path`.
 A dependency file with an x86-64 slice is a host image: it is bound and run natively, never translated.
 A required dependency that is not found raises `FileNotFoundError`; a missing weak dependency is skipped.
-Images get fixed addresses from `0x200000000`, each on a 16 MB boundary with at least 16 MB between images, and the guest C++ runtime always sits at `0x400000000`, `0x410000000` and `0x420000000`.
+Images start at `0x200000000` by default and `0x240000000` in AddressSanitizer builds to avoid a host mapping observed near the second image. Each starts on a 16 MB boundary with at least 16 MB between images. The guest C++ runtime always sits at `0x400000000`, `0x410000000` and `0x420000000`.
 
 ## 2. Link
 
