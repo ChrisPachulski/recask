@@ -232,3 +232,9 @@ CASES += [{"name": "ldadd Rt==Rs, swpal base==Rt", "asm": "ldadd w8, w8, [x0]\ns
                   "cmge d8, d2, d2\ncmge d9, d1, d2\ncmhi d10, d11, d12\nret",
            "vregs": {0: (LO_JUNK, HI), 1: (0xFFFFFFFFFFFFFFF0, HI), 2: (0x10, HI), 3: (LO_JUNK, HI), 4: (LO_JUNK, HI), 5: (LO_JUNK, HI),
                      6: (LO_JUNK, HI), 7: (LO_JUNK, HI), 8: (LO_JUNK, HI), 9: (LO_JUNK, HI), 10: (LO_JUNK, HI), 11: (5, HI), 12: (5, 7)}}]
+
+CASES += [
+    {"name": "wsp write zero extends", "asm": "mov wsp, w0\nret", "regs": {0: 0x100000010}},
+    {"name": "wsp add wraps", "asm": "add wsp, wsp, #16\nret", "regs": {"sp": 0xfffffff0}},
+    {"name": "wsp compare low bits", "asm": "cmp wsp, #16\nret", "regs": {"sp": 0x100000010}, "flags": True},
+]

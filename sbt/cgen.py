@@ -20,7 +20,8 @@ SIMD = set("vdsqhb")
 ###############
 def reg_parts(name: str) -> tuple[str, int, int]:
     """(kind, index, width_bits); kind in x/sp/zr/v/d/s/h/b/q."""
-    n = {"fp": "x29", "lr": "x30", "wsp": "sp"}.get(name, name)
+    n = {"fp": "x29", "lr": "x30"}.get(name, name)
+    if name == "wsp": return ("sp", 31, 32)
     if n in ("sp",): return ("sp", 31, 64)
     if n in ("xzr", "wzr"): return ("zr", 31, 32 if name == "wzr" else 64)
     if n[0] == "x" and n[1:].isdigit(): return ("x", int(n[1:]), 64)

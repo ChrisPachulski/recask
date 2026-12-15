@@ -48,6 +48,7 @@ def cstr(b: bytes, i: int) -> str:
 def parse_image(path: str) -> dict:
     """Load commands of one thin arm64 Mach-O: segments, sections (with flags), dylib deps, rpaths, LC_MAIN, fixup info."""
     data = open(path, "rb").read()
+    if len(data) < 32: raise ValueError("%s: truncated Mach-O header" % path)
     magic, cpu, _, filetype, ncmds = struct.unpack_from("<5I", data, 0)
     if magic != MH_MAGIC_64 or cpu != CPU_ARM64:
         raise ValueError("%s: not a thin arm64 Mach-O" % path)
@@ -55,19 +56,44 @@ def parse_image(path: str) -> dict:
          "rpaths": [], "main_off": None, "chained": None, "dyld_info": None, "exports_lc": None, "fstarts_lc": None,
          "flags": struct.unpack_from("<I", data, 24)[0], "routines": None, "id": None, "symtab": None, "sect_align": {}, "ro_segs": set(), "fixed_segs": set()}
     i = 32
+    end = i + struct.unpack_from("<I", data, 20)[0]
+    if end > len(data) or ncmds > (end - i) // 8:
+        raise ValueError("%s: invalid load command table" % path)
+    minimum = {LC_SEGMENT_64: 72, LC_MAIN: 24, LC_SYMTAB: 24, LC_ID_DYLIB: 24, LC_RPATH: 12,
+               LC_DYLD_INFO: 48, LC_DYLD_INFO_ONLY: 48, LC_ROUTINES_64: 72, LC_FUNCTION_STARTS: 16,
+               LC_DYLD_CHAINED_FIXUPS: 16, LC_DYLD_EXPORTS_TRIE: 16}
     for _ in range(ncmds):
+        if i + 8 > end: raise ValueError("%s: truncated load command" % path)
         cmd, sz = struct.unpack_from("<II", data, i)
+        if sz < minimum.get(cmd, 24 if cmd in DYLIB_CMDS else 8) or sz % 8 or i + sz > end:
+            raise ValueError("%s: invalid load command size at %d" % (path, i))
+        if cmd in DYLIB_CMDS or cmd in (LC_ID_DYLIB, LC_RPATH):
+            start = struct.unpack_from("<I", data, i + 8)[0]
+            if start < (12 if cmd == LC_RPATH else 24) or data.find(b"\0", i + start, i + sz) == -1:
+                raise ValueError("%s: invalid load command string" % path)
         if cmd == LC_ID_DYLIB:
             m["id"] = cstr(data, i + struct.unpack_from("<I", data, i + 8)[0])
         elif cmd == LC_SYMTAB:
             m["symtab"] = struct.unpack_from("<4I", data, i + 8)
+            symoff, count, stroff, strsize = m["symtab"]
+            if symoff + count * 16 > len(data) or stroff + strsize > len(data):
+                raise ValueError("%s: symbol table outside image" % path)
         elif cmd == LC_SEGMENT_64:
             m["segs"].append((cstr(data[i + 8:i + 24] + b"\0", 0),) + struct.unpack_from("<4Q", data, i + 24))
+            _, _, vmsize, fileoff, filesize = m["segs"][-1]
+            if filesize > vmsize or fileoff + filesize > len(data):
+                raise ValueError("%s: segment outside image" % path)
             if not struct.unpack_from("<I", data, i + 60)[0] & VM_PROT_WRITE: m["ro_segs"].add(m["segs"][-1][0])   # initprot
             if struct.unpack_from("<I", data, i + 68)[0] & SG_READ_ONLY: m["fixed_segs"].add(m["segs"][-1][0])
-            for k in range(struct.unpack_from("<I", data, i + 64)[0]):
+            count = struct.unpack_from("<I", data, i + 64)[0]
+            if 72 + count * 80 > sz: raise ValueError("%s: truncated section table" % path)
+            for k in range(count):
                 s = i + 72 + 80 * k
                 addr, size, off, align = struct.unpack_from("<QQII", data, s + 32)
+                if align > 31: raise ValueError("%s: invalid section alignment" % path)
+                vmaddr = m["segs"][-1][1]
+                if addr < vmaddr or addr + size > vmaddr + vmsize:
+                    raise ValueError("%s: section outside segment" % path)
                 flags, _r1, r2 = struct.unpack_from("<3I", data, s + 64)
                 m["sects"].append((cstr(data[s + 16:s + 32] + b"\0", 0), cstr(data[s:s + 16] + b"\0", 0), addr, size, off, flags, r2))
                 m["sect_align"][m["sects"][-1][:2]] = 1 << align       # (segment, section) -> bytes
@@ -89,7 +115,13 @@ def parse_image(path: str) -> dict:
             m["routines"] = struct.unpack_from("<Q", data, i + 8)[0]   # -init function, unslid vmaddr
         i += sz
     m["segs"] = [s for s in m["segs"] if s[0] != "__PAGEZERO"]
+    if i != end or not any(s[0] == "__TEXT" for s in m["segs"]):
+        raise ValueError("%s: invalid command table or missing __TEXT" % path)
     m["vm_base"] = next(s[1] for s in m["segs"] if s[0] == "__TEXT")
+    if any(s[1] < m["vm_base"] for s in m["segs"]):
+        raise ValueError("%s: segment below __TEXT" % path)
+    for table in (m["chained"], m["exports_lc"], m["fstarts_lc"]):
+        if table and sum(table) > len(data): raise ValueError("%s: linkedit table outside file" % path)
     m["vm_size"] = max(s[1] + s[2] for s in m["segs"]) - m["vm_base"]
     return m
 
@@ -162,11 +194,13 @@ def chained_fixups(m: dict) -> tuple[list, list]:
         page_count = struct.unpack_from("<H", cf, p + 20)[0]
         if pfmt not in (CHAINED_PTR_64, CHAINED_PTR_64_OFFSET):
             raise NotImplementedError("chained pointer format %d" % pfmt)
-        vmaddr, _, fileoff, _ = segs[si]
+        vmaddr, _, fileoff, filesize = segs[si]
         for pi, ps in enumerate(struct.unpack_from("<%dH" % page_count, cf, p + 22)):
             if ps == macho.PAGE_NO_FIXUPS: continue
             o = pi * page_size + ps
             while True:
+                if o + 8 > min(filesize, (pi + 1) * page_size):
+                    raise ValueError("chained fixup outside its page")
                 v = struct.unpack_from("<Q", data, fileoff + o)[0]
                 if v >> 63:
                     ordv, name, weak, add = imports[v & 0xFFFFFF]
@@ -182,6 +216,8 @@ def chained_fixups(m: dict) -> tuple[list, list]:
 def sleb(b: bytes, i: int) -> tuple[int, int]:
     r = s = 0
     while True:
+        if i < 0 or i >= len(b) or s > 63 or (s == 63 and b[i] not in (0, 127)):
+            raise ValueError("truncated or overflowing SLEB128")
         c = b[i]; i += 1; r |= (c & 0x7F) << s; s += 7
         if c < 0x80: return (r - (1 << s) if c & 0x40 else r), i
 
@@ -232,6 +268,8 @@ def classic_binds(stream: bytes, segs: list, lazy: bool, ordv0: int = 0) -> list
         elif op == 0xB0: out.append((addr, ordv, name, weak, add)); addr += 8 + imm * 8
         elif op == 0xC0:
             n, i = macho.uleb(stream, i); skip, i = macho.uleb(stream, i)
+            if n and not any(a <= addr and addr + (n - 1) * (8 + skip) + 8 <= a + size for a, size, _, _ in segs):
+                raise ValueError("bind run outside segment")
             for _ in range(n): out.append((addr, ordv, name, weak, add)); addr += 8 + skip
         else: raise NotImplementedError("bind opcode 0x%x" % op)
     return out
@@ -248,9 +286,14 @@ def export_trie(m: dict) -> dict:
     """name -> (kind, value, reexport_name, weak_def) from LC_DYLD_EXPORTS_TRIE or LC_DYLD_INFO's export trie."""
     off, size = m["exports_lc"] or ((m["dyld_info"][8], m["dyld_info"][9]) if m["dyld_info"] else (0, 0))
     b, out, stack = m["data"][off:off + size], {}, [(0, "")]
+    if len(b) != size: raise ValueError("export trie outside image")
+    seen: set[int] = set()
     while stack and size:
         node, prefix = stack.pop()
+        if node in seen: raise ValueError("repeated node in export trie")
+        seen.add(node)
         term, j = macho.uleb(b, node)
+        if j + term >= size: raise ValueError("truncated export node")
         if term:
             flags, k = macho.uleb(b, j)
             if flags & EXPORT_REEXPORT:
@@ -291,6 +334,7 @@ def host_slice(path: str) -> bool:
     if struct.unpack_from("<II", head, 0) == (MH_MAGIC_64, CPU_X86_64): return True
     magic, n = struct.unpack_from(">II", head, 0)
     step = {FAT_MAGIC: 20, FAT_MAGIC_64: 32}.get(magic)
+    if step and 8 + step * min(n, 64) > len(head): raise ValueError("%s: truncated universal header" % path)
     return step is not None and any(struct.unpack_from(">I", head, 8 + step * i)[0] == CPU_X86_64 for i in range(min(n, 64)))
 
 def is_arm64_only_dylib(path: str) -> bool:
@@ -371,8 +415,11 @@ def load_images(exe_path: str, host_names: frozenset = frozenset(), extra_dylibs
         img["runtime"] = os.path.dirname(img["path"]) == rt_dir and img["id"] in RUNTIME_LOAD
         img["load"] = RUNTIME_LOAD[img["id"]] if img["runtime"] else base
         img["slide"] = (img["load"] - img["vm_base"]) & (2 ** 64 - 1)
-        img["exports"] = export_trie(img)
-        img["rebases"], img["binds"] = fixups(img)
+        try:
+            img["exports"] = export_trie(img)
+            img["rebases"], img["binds"] = fixups(img)
+        except (struct.error, IndexError, StopIteration) as exc:
+            raise ValueError("%s: malformed exports or fixups" % img["path"]) from exc
         img["fstarts"] = sorted(set(function_starts(img) if img["fstarts_lc"] else []) | set(objc_stub_starts(img)))
         if not img["runtime"]: base = (base + img["vm_size"] + IMAGE_ALIGN - 1) // IMAGE_ALIGN * IMAGE_ALIGN + IMAGE_ALIGN
     if base > min(RUNTIME_LOAD.values()): raise MemoryError("guest images reach the fixed runtime bases at 0x%x" % base)

@@ -72,14 +72,14 @@ clang compiles the chunks for x86-64 at `-O2` and `host.cpp` as Objective-C++ at
 Chunk objects go through a content-addressed cache keyed by the compiler version, the SDK build, the compile flags and the source text, in `sbt/build/objcache` or `GDYLD_OBJCACHE`.
 `compile_stats.json` records each compile's seconds and peak memory.
 `host_link_cmds.json` keeps the `host.cpp` compile and link commands, which `tools/relink_host.py` reruns after a change to the host runtime headers.
-A host dylib that the program loads through `@loader_path` or `@executable_path` is symlinked into the output directory.
+A host dylib that the program loads through `@loader_path` or `@executable_path` gets a link inside the output directory. Recask rejects paths that traverse a parent, cross a symlinked directory or collide with another entry. A link to the same target can be reused.
 A guest-host incompatibility found by the host link raises `LookupError` with the message `gdyld link: ...`.
 
 ## 6. Run
 
-When `translated` starts, its `main()` in `sbt/gbridge.hpp`:
+When `translated` starts, its `main()` in `sbt/gbridge_main.hpp`:
 
-1. maps the import slots and reads each `image<k>.bin` back to its address, stopping with `FATAL: cannot open guest image` if one is missing;
+1. maps import slots and loads the guest images from a single directory, checking their lengths and SHA-256 digests before binding imports,
 2. resolves every host import and writes the host binds, stopping with `FATAL: symbol not found in the host` for a missing non-weak one;
 3. registers the guest's Objective-C selectors, protocols, classes and categories, then its Swift records, with the host runtimes;
 4. runs `+load` methods and initializers in dependency order;
@@ -87,7 +87,7 @@ When `translated` starts, its `main()` in `sbt/gbridge.hpp`:
 
 When `main` returns, the thread-local destructors run and the process exits with `main`'s return value.
 Guest threads run on host threads, and each one gets a guest stack of the size its attributes ask for.
-`_NSGetExecutablePath` returns the original arm64 executable's path, not the path of `translated`.
+`_NSGetExecutablePath` returns the live executable path for a packaged application and the original guest path for a standalone translation.
 
 ## Diagnostic tools
 

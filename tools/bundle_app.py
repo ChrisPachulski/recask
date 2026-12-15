@@ -7,7 +7,9 @@ Run bare: sbtenv/bin/python tools/bundle_app.py <input.app> <output.app> [--ui-g
 # imports and constants
 ###############
 from __future__ import annotations
-import glob, os, plistlib, shutil, subprocess, sys, tempfile
+import os, plistlib, shutil, subprocess, sys, tempfile
+
+from bundle_paths import bundle_path, publish, validate_paths
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "sbt"))
@@ -42,13 +44,13 @@ def parse_cli(argv: list[str]) -> tuple[str, str, bool, str | None, bool, str | 
 
 def main_executable(app_path: str) -> tuple[str, str]:
     """Return (CFBundleExecutable name, absolute path to Contents/MacOS/<exe>) from Info.plist."""
-    plist_path = os.path.join(app_path, "Contents", "Info.plist")
+    plist_path = bundle_path(app_path, "Contents", "Info.plist")
     if not os.path.isfile(plist_path): raise SystemExit("bundle_app.py: missing Info.plist in %s" % app_path)
     with open(plist_path, "rb") as f: info = plistlib.load(f)
     name = info.get("CFBundleExecutable")
     if not isinstance(name, str) or not name:
         raise SystemExit("bundle_app.py: CFBundleExecutable missing in %s" % plist_path)
-    exe = os.path.join(app_path, "Contents", "MacOS", name)
+    exe = bundle_path(app_path, "Contents", "MacOS", name)
     if not os.path.isfile(exe): raise SystemExit("bundle_app.py: executable not found: %s" % exe)
     return name, exe
 
@@ -58,34 +60,30 @@ def run_cmd(cmd: list[str], label: str) -> None:
     if r.returncode != 0:
         raise SystemExit("bundle_app.py: %s failed (exit %d): %s" % (label, r.returncode, (r.stderr or r.stdout).strip()[-1000:]))
 
-def package_bundle(in_app: str, out_app: str, exe_name: str, work_dir: str, sign_id: str | None) -> int:
-    """Copy in_app -> out_app, install translated exe + image*.bin into Resources/recask, and optionally re-sign."""
-    if os.path.realpath(in_app) == os.path.realpath(out_app):
-        raise SystemExit("bundle_app.py: output.app must differ from input.app")
-    if os.path.exists(out_app): shutil.rmtree(out_app)
+def stage_bundle(in_app: str, out_app: str, exe_name: str, work_dir: str, sign_id: str | None, images: list[str]) -> None:
+    """Install only the current translation's artifacts into a fresh private copy."""
     shutil.copytree(in_app, out_app, symlinks=True)
-    dst_exe = os.path.join(out_app, "Contents", "MacOS", exe_name)
+    dst_exe = bundle_path(out_app, "Contents", "MacOS", exe_name)
     shutil.copy2(os.path.join(work_dir, "translated"), dst_exe)
     os.chmod(dst_exe, 0o755)
-    recask_dir = os.path.join(out_app, "Contents", "Resources", "recask")
-    os.makedirs(recask_dir, exist_ok=True)
-    bins = sorted(glob.glob(os.path.join(work_dir, "image*.bin")))
-    for b in bins: shutil.copy2(b, os.path.join(recask_dir, os.path.basename(b)))
-    subprocess.run(["xattr", "-dr", "com.apple.quarantine", out_app], capture_output=True)
+    recask_dir = bundle_path(out_app, "Contents", "Resources", "recask")
+    os.makedirs(recask_dir)
+    for b in images: shutil.copy2(b, os.path.join(recask_dir, os.path.basename(b)))
     if sign_id is not None:
         run_cmd(["codesign", "--force", "--deep", "--sign", sign_id, out_app], "codesign")
         run_cmd(["codesign", "--verify", "--deep", "--strict", out_app], "codesign --verify")
-    return len(bins)
 
 def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, scan: bool, work_dir: str | None,
                extra_dylibs: list[str]) -> None:
     """Translate in_app and build a portable, re-signed x86-64 bundle at out_app."""
+    validate_paths(in_app, out_app, work_dir)
     exe_name, exe_path = main_executable(in_app)
     extras = list(extra_dylibs)
     if scan: extras = list(dict.fromkeys(extras + gdyld.scan_bundle(exe_path)))
     sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=True).stdout.strip()
     tmp = tempfile.TemporaryDirectory(prefix="recask_bundle_") if work_dir is None else None
-    wdir = tmp.name if tmp is not None else (work_dir or "")
+    if work_dir: os.makedirs(work_dir, exist_ok=True)
+    wdir = tmp.name if tmp is not None else tempfile.mkdtemp(dir=work_dir, prefix="build-")
     try:
         try:
             res = gdyld.translate(exe_path, wdir, sdk, ui_guard=ui_guard, extra_dylibs=extras or None)
@@ -95,7 +93,14 @@ def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, s
         if res["error"] or res["unsupported"]:
             raise SystemExit("bundle_app.py: build failed (unsupported=%d, error=%s)" % (
                 len(res["unsupported"]), res["error"][-1000:] or "none"))
-        nbins = package_bundle(in_app, out_app, exe_name, wdir, sign_id)
+        parent = os.path.dirname(out_app)
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as staging:
+            staged = os.path.join(staging, os.path.basename(out_app))
+            stage_bundle(in_app, staged, exe_name, wdir, sign_id, res["images"])
+            validate_paths(in_app, out_app, work_dir)
+            publish(staged, out_app)
+        nbins = len(res["images"])
         print("bundled %s -> %s | images: %d | plugins: %d | signed: %s" % (
             os.path.basename(in_app), out_app, nbins, len(extras), sign_id if sign_id is not None else "no"))
     finally:
@@ -104,5 +109,4 @@ def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, s
 ###############
 # run
 ###############
-IN_APP, OUT_APP, UI_GUARD, SIGN_ID, SCAN, WORK_DIR, EXTRAS = parse_cli(sys.argv[1:])
-bundle_app(IN_APP, OUT_APP, UI_GUARD, SIGN_ID, SCAN, WORK_DIR, EXTRAS)
+bundle_app(*parse_cli(sys.argv[1:]))

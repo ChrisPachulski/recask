@@ -27,7 +27,7 @@ So raising `NotImplementedError` is how a helper declines a form it does not imp
 The helpers in `sbt/cgen.py` build the C text for register and memory operands.
 
 `cgen.reg_parts()` maps a Capstone register name to `(kind, index, width)`.
-`fp` and `lr` are `x29` and `x30`, `wsp` is `sp`, `wzr` is the zero register at width 32, and `wN` is register `N` of kind `x` at width 32.
+`fp` and `lr` are `x29` and `x30`, `wsp` names the stack pointer at width 32, `wzr` is the zero register at width 32, and `wN` is register `N` of kind `x` at width 32.
 Any other name raises `NotImplementedError`, so the instruction becomes unsupported.
 
 `cgen.wr()` returns the C statement that writes an integer register.
@@ -55,7 +55,7 @@ Cases live in a `CASES` list in a module in `sbt/`; pass the module names on the
 sbtenv/bin/python sbt/microtest.py cases_scalar cases_neon
 ```
 
-The run ends with an assertion that every case passed.
+Missing results and failed comparisons produce a nonzero exit even when Python assertions are disabled.
 `tools/run_beds.py` runs the existing case modules as its `microtest_*` beds.
 
 New cases can go into an existing case module or a new one; a new module runs with the suite once a `microtest_*` bed in `tools/run_beds.py` names it.

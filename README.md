@@ -29,7 +29,7 @@ In the code and these docs, the translated program is the guest and the Intel Ma
 - **Typed calls into macOS** — C functions the SDK declares are bridged with their prototypes' types; `printf` and `objc_msgSend` have hand-written bridges.
 - **Objective-C, blocks, Swift and C++** — guest classes join the host runtime, guest blocks become host blocks, Swift imports use swiftc's signatures, C++ exceptions unwind.
 - **Loud stops** — what a translation cannot run stops with a `FATAL:` line and exit status 70; the gaps that change output instead are in [docs/limits.md](docs/limits.md).
-- **Tested against native** — 35 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; any mismatch fails.
+- **Tested against native** — 36 test beds, most differential: translated arm64 builds against native x86-64 ones, single instructions against the Unicorn emulator; unexpected mismatches fail. The adversarial runner records exact output for known ABI limitations.
 
 ## Install
 
@@ -60,6 +60,8 @@ The script downloads the LLVM 20.1.8 source release from GitHub when `guestrt/sr
 </details>
 
 ## Quick start
+
+Use trusted executables and libraries. Recask runs guest code with your account’s permissions and calls native frameworks. The UI guard only restricts window and GPU operations. Use a dedicated build directory since translation rewrites generated files there.
 
 Write a small C program, `hello.c`:
 
@@ -95,8 +97,8 @@ hello from arm64, 2 args
 Three things to know before your own program:
 
 - **The first translation in a checkout is slower.** It builds the Swift signature database `sbt/swift_sigs.json` from the Swift corpus with `swiftc`; later translations reuse it, and compiled chunks are cached in `sbt/build/objcache`.
-- **The output directory is portable.** `translated` locates `image0.bin`, `image1.bin`, ... next to itself (or under `../Resources/recask/` when packaged into a `.app` bundle via `tools/bundle_app.py`), falling back to the original build path.
-- **CLI options.** `tools/translate.py` accepts `--ui-guard-off` (allow window-server, AppKit and GPU calls), `--scan-bundle` (include arm64-only plugins/frameworks in the enclosing `.app` for lazy `dlopen`), and `--extra-dylib=<path>` (repeatable). To turn an arm64 `.app` into a portable, locally re-signed Intel `.app`, run `sbtenv/bin/python tools/bundle_app.py <Input.app> <Output.app> --ui-guard-off`.
+- **The output directory is portable.** `translated` locates `image0.bin`, `image1.bin`, ... next to itself (or under `../Resources/recask/` when packaged into a `.app` bundle via `tools/bundle_app.py`), using the original build directory if the first image is absent beside a standalone executable. The loader checks each image against its compiled size and SHA-256 digest.
+- **CLI options.** `tools/translate.py` accepts `--ui-guard-off` (allow window-server, AppKit and GPU calls), `--scan-bundle` (include arm64-only plugins/frameworks in the enclosing `.app` for lazy `dlopen`), and `--extra-dylib=<path>` (repeatable). To turn an arm64 `.app` into a portable, locally re-signed Intel `.app`, run `sbtenv/bin/python tools/bundle_app.py <Input.app> <Output.app> --ui-guard-off`. Choose a new destination outside the input bundle. Signing and verification finish before publication.
 
 ## What it runs
 
@@ -227,7 +229,7 @@ At start, `translated` maps the guest images at fixed addresses from `0x20000000
 ## Limits
 
 - A translation is headless by default: AppKit, Metal and the window-server and display functions stop the program before they run. `--ui-guard-off` lets a translated app reach the window server and the GPU.
-- Only the executable and the arm64 dylibs it links are translated; `dlopen` of any other arm64 file returns `NULL`, and `dlerror()` says why.
+- By default Recask translates the executable and its linked arm64 dylibs. Use `--scan-bundle` or `--extra-dylib` to include lazy plugins. Opening an untranslated arm64 file returns `NULL` with a diagnostic from `dlerror()`.
 - Code the program generates while it runs is not translated; a branch outside the translated images and the known bridges stops with `FATAL: indirect branch to an unmapped target`.
 - SVE and SME instructions are lifted to a stop that fires only if one runs; other instructions with no lifter case are counted on the last line of `tools/translate.py`, which then exits 1.
 - The input must be a thin arm64 Mach-O executable with an `LC_MAIN` entry point.

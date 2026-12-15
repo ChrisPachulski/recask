@@ -245,7 +245,13 @@ static void dl_fail(const char* h, const char* nm) {            /* dyld's messag
 /* ---- initializers: dyld's runInitializersBottomUpPlusUpwardLinks, at start from the main executable and on dlopen from the
    opened image: an image is marked when first reached (one already started, or a cycle back into it, is skipped), its
    dependencies run first and its upward links after the rest, then its +load methods and initializers ---- */
-static unsigned char* istate;                                  /* per image: 1 once its initialization has started */
+static unsigned char* istate;                                  /* 0 pending, 1 initializing, 2 ready */
+static unsigned char* global_image;                            /* visible via RTLD_DEFAULT */
+static pthread_mutex_t init_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+struct InitLock {
+  InitLock() { pthread_mutex_lock(&init_mu); }
+  ~InitLock() { pthread_mutex_unlock(&init_mu); }
+};
 static int g_argc; static char** g_argv; static char** g_envp;
 static const char* g_apple[] = {"executable_path=", nullptr};
 static bool g_init_only;                                       /* GDYLD_INIT_ONLY: report each image's +load and initializers */
@@ -268,7 +274,8 @@ static void run_image(int k, CPU* c, uint64_t top) {          /* c: the main CPU
 }
 enum { DANGLE_MAX = 256 };
 static void init_up(int k, CPU* c, uint64_t top, int* dang, int& nd) {
-  if (__atomic_exchange_n(&istate[k], (unsigned char)1, __ATOMIC_ACQ_REL)) return;   /* dyld's beginInitializers */
+  if (istate[k]) return;                                       /* same-thread cycle or completed dependency */
+  istate[k] = 1;
   for (int i = 0; i < GD_DLI[k].nidep; i++) {
     int j = GD_DLI[k].idep[i];
     if (j >= 0) { init_up(j, c, top, dang, nd); continue; }
@@ -278,10 +285,16 @@ static void init_up(int k, CPU* c, uint64_t top, int* dang, int& nd) {
     if (!have) dang[nd++] = ~j;
   }
   run_image(k, c, top);
+  istate[k] = 2;
 }
 static void init_from(int k, CPU* c, uint64_t top) {
+  InitLock lock;
   if (GD_NDLI != NIMG) {                                      /* a build without gdyld's tables: load order */
-    for (int o = 0; o < NORDER; o++) if (!__atomic_exchange_n(&istate[ORDER[o]], (unsigned char)1, __ATOMIC_ACQ_REL)) run_image(ORDER[o], c, top);
+    for (int o = 0; o < NORDER; o++) if (!istate[ORDER[o]]) {
+      istate[ORDER[o]] = 1;
+      run_image(ORDER[o], c, top);
+      istate[ORDER[o]] = 2;
+    }
     return;
   }
   int d1[DANGLE_MAX], d2[DANGLE_MAX], d3[DANGLE_MAX], n1 = 0, n2 = 0, n3 = 0;
@@ -308,18 +321,21 @@ static void gd_init_paths() {
     }
   }
 }
-static FILE* open_guest_image(const char* orig) {             /* portable lookup: .app Resources/recask -> exe dir -> build path */
+static FILE* open_guest_image(const char* orig) {             /* select one root on image zero for the entire build */
+  static bool use_build_dir;
+  if (use_build_dir) return fopen(orig, "rb");
   const char* base = strrchr(orig, '/');
   base = base ? base + 1 : orig;
   char cand[PATH_MAX];
   if (gd_exe_dir[0]) {
     if (gd_bundle_mode) {
       snprintf(cand, sizeof cand, "%s/../Resources/recask/%s", gd_exe_dir, base);
-      if (FILE* f = fopen(cand, "rb")) return f;
+      return fopen(cand, "rb");
     }
     snprintf(cand, sizeof cand, "%s/%s", gd_exe_dir, base);
-    if (FILE* f = fopen(cand, "rb")) return f;
+    if (orig != IMG[0].file || access(cand, F_OK) == 0) return fopen(cand, "rb");
   }
+  use_build_dir = true;
   return fopen(orig, "rb");
 }
 static bool bundle_remap(const char* orig, char* out) {       /* remap .../Orig.app/Contents/X -> .../Live.app/Contents/X */
@@ -402,7 +418,19 @@ static void sp_dlopen(CPU* c, int) {
   if (!nm) { c->X[0] = (uint64_t)(uintptr_t)(mode & RTLD_FIRST ? RTLD_MAIN_ONLY : RTLD_DEFAULT); return; }
   char first[PATH_MAX] = "";
   if (int k = dl_find(nm, me, first); k >= 0) {
+    InitLock lock;
+    if ((mode & RTLD_NOLOAD) && !istate[k]) {
+      snprintf(dl_msg, sizeof dl_msg, "gdyld: %s is not loaded", nm);
+      dl_msg_set = true; c->X[0] = 0; return;
+    }
     init_from(k, nullptr, 0);                                 /* its pending initializers run before dlopen returns */
+    if (!(mode & RTLD_LOCAL) && istate[k] == 2) {
+      if (k < GD_NDLI) for (int i = 0; i < GD_DLI[k].ndeps; i++) {
+        int j = GD_DLI[k].deps[i];
+        if (j >= 0 && istate[j] == 2) __atomic_store_n(&global_image[j], (unsigned char)1, __ATOMIC_RELEASE);
+      }
+      __atomic_store_n(&global_image[k], (unsigned char)1, __ATOMIC_RELEASE);
+    }
     c->X[0] = GD_DLH + 16 * (uint64_t)k + (mode & RTLD_FIRST ? 1 : 0);
     return;
   }
@@ -465,7 +493,11 @@ static void sp_dlsym(CPU* c, int) {
   } else if ((h == RTLD_SELF || h == RTLD_NEXT) && me < GD_NDLI) r = dl_search(GD_DLI[me].deps, GD_DLI[me].ndeps, h == RTLD_NEXT, nm, false);
   else if (h == RTLD_MAIN_ONLY && GD_NDLI) r = dl_search(GD_DLI[0].first, GD_DLI[0].nfirst, 0, nm, true);
   else if (h == RTLD_DEFAULT || h == RTLD_SELF || h == RTLD_NEXT || h == RTLD_MAIN_ONLY) {
-    r = guest_export(nm, 0, h == RTLD_MAIN_ONLY ? 1 : NIMG);
+    for (int i = 0; i < NGEXP; i++) {
+      int j = GEXP[i].img;
+      if ((h == RTLD_MAIN_ONLY ? j == 0 : __atomic_load_n(&global_image[j], __ATOMIC_ACQUIRE)) &&
+          !strcmp(GEXP[i].name, nm)) { r = GEXP[i].addr; break; }
+    }
     if (!r && h != RTLD_MAIN_ONLY) r = host_sym(dlsym(RTLD_NEXT, nm), nm);
   } else { c->X[0] = host_sym(dlsym(h, nm), nm); return; }        /* a host handle: the host's own error on a miss */
   if (r) (void)dlerror();                                     /* misses on the way (host libraries) leave no error */

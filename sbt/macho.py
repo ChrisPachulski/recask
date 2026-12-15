@@ -25,6 +25,8 @@ def uleb(b: bytes, i: int) -> tuple[int, int]:
     """Decode one ULEB128 at b[i]; return (value, next index)."""
     r = s = 0
     while True:
+        if i < 0 or i >= len(b) or s > 63 or (s == 63 and b[i] > 1):
+            raise ValueError("truncated or overflowing ULEB128")
         c = b[i]; i += 1; r |= (c & 0x7F) << s; s += 7
         if c < 0x80: return r, i
 

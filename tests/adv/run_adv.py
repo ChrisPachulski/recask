@@ -82,6 +82,16 @@ LIMIT = {                                                              # test ->
     "abi_xent": "a call to an extra entry gets the primary entry's facts",
     "abi_psv": "a read of a callee-saved register after its prologue save is not an entry read",
     "abi_sjp": "setjmp called through a pointer leaves its return site no resume point"}
+# Exact, four-row signatures for the documented hand-assembly ABI gaps.
+# Any new difference, signal or missing output fails even for a listed case.
+LIMIT_ROWS = {
+    "keep": ["99 99"] * 4, "back": ["0 0"] * 4, "tail": ["0 0"] * 4, "fwd": ["7 0"] * 4,
+    "join": ["8 8 8", "8 8 9", "10 10 10", "10 10 11"], "lpe": ["8", "9", "10", "11"],
+    "ind": ["8 8 8", "9 9 9", "10 10 10", "11 11 11"], "gcs": ["0 0"] * 4,
+    "gcw": ["0"] * 4, "bxs": ["0"] * 4, "swl": ["0 0"] * 4, "swn": ["1"] * 4,
+    "swo": ["8", "9", "10", "11"], "objc": ["0"] * 4, "nzcv": ["0"] * 4,
+    "xent": ["11 0"] * 4, "psv": ["0"] * 4,
+}
 LC_ROUTINES_64, ROUTINES_SIZE = 0x1A, 72
 VA_CASES = [                                                           # (name, fmt, [(kind, C expr)]); kind d=double L=long double i=int p=ptr
     ("p12", "%d %u %ld %lld %c %f %e %g %s %x %hhd %zu",
@@ -299,7 +309,8 @@ def oracle(tests: dict[str, list[tuple[str, list[str], list[str]]]], sdk: str) -
         with open(os.path.join(BUILD, "expected", name + ".txt"), "w") as fh:
             fh.write(out + "EXIT %d\n" % rc)
         side = translated(name, exe["arm64"], sdk, out + "EXIT %d\n" % rc) if not errs["arm64"] else ["translated BLOCKED: arm64 build failed"]
-        VERDICTS.append((name, "BUILD-FAIL x86_64" if errs["x86_64"] else side[0].split(None, 1)[1]))
+        VERDICTS.append((name, "BUILD-FAIL x86_64" if errs["x86_64"] else
+                         "ORACLE-TIMEOUT" if rc == 999 else side[0].split(None, 1)[1]))
         lines.append("%-22s x86 build %s | arm64 build %s (%s) | native exit %d, %d stdout lines | %s" % (
             name, "ok" if not errs["x86_64"] else "FAIL", "ok" if not errs["arm64"] else "FAIL",
             archs_of(exe["arm64"]), rc, out.count("\n"), side[0]))
@@ -327,6 +338,18 @@ def loud_status(name: str, got: str, want: str, rc: int, err: str) -> str:
             "translated LOUD-MISSING exit %d, stdout prefix ok %s, stderr %r" % (rc, prefix_ok, err[-200:]))
 
 
+def known_limit(name: str, got: str, want: str, err: str) -> bool:
+    """Accept only the documented failure signature after a successful reference run."""
+    if not want.endswith("EXIT 0\n"): return False
+    if name == "abi_sjp":
+        return got == "EXIT 70\n" and bool(re.fullmatch(
+            r"FATAL: non-local transfer found no owning frame on the main thread 0x[0-9a-f]+", err))
+    case = name.removeprefix("abi_")
+    if case not in LIMIT_ROWS: return False
+    expected = "".join("%s %d -> %s\n" % (case, i, row) for i, row in enumerate(LIMIT_ROWS[case], 1))
+    return got == expected + "EXIT 0\n"
+
+
 def translated(name: str, exe: str, sdk: str, want: str) -> list[str]:
     """Translate one arm64 program with gdyld, run it in the guest's run dir, diff stdout+exit with the oracle; LOUD tests must instead be refused by gdyld or stop at run time with the expected message."""
     out_dir = os.path.join(BUILD, "gdyld", name)
@@ -350,7 +373,9 @@ def translated(name: str, exe: str, sdk: str, want: str) -> list[str]:
     with open(os.path.join(BUILD, "translated", name + ".txt"), "w") as fh:
         fh.write(got)
     rc = int(got.rsplit("EXIT ", 1)[1]) if "EXIT " in got else 999
-    status = (loud_status(name, got, want, rc, err) if name in LOUD else
+    status = ("translated TIMEOUT" if rc == 999 else
+              loud_status(name, got, want, rc, err) if name in LOUD else
+              "translated DIFF " + first_diff(got, want) if name in LIMIT and got != want and not known_limit(name, got, want, err) else
               ("translated LIMIT (%s; %s)" % (LIMIT[name], first_diff(got, want)) if got != want else
                "translated LIMIT-FIXED (%s, yet it matches)" % LIMIT[name]) if name in LIMIT else
               "translated MATCH" if got == want else "translated DIFF " + first_diff(got, want))
@@ -441,7 +466,12 @@ def gfmt_probe(sdk: str) -> list[str]:
     if r.returncode:
         return ["probe build FAIL: " + r.stderr.strip()[:600]]
     p = run([exe], timeout=RUN_TIMEOUT)
-    return p.stdout.strip().splitlines() + ["probe exit %d" % p.returncode]
+    lines = p.stdout.strip().splitlines()
+    expected = {name for name, _, _ in VA_CASES} | {"printf_9001"}
+    completed = {ln.split()[1] for ln in lines if ln.startswith("CASE ") and len(ln.split()) >= 3}
+    if p.returncode or completed != expected:
+        lines.append("probe FAIL: exit %d, unmatched cases %s" % (p.returncode, sorted(expected ^ completed)))
+    return lines
 
 
 ###############

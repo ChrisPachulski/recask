@@ -1,6 +1,6 @@
 """Mutation testing harness for recask's AArch64 lifter: injects 16 targeted semantic bugs into
 sandboxed temporary copies of sbt/ (never touching the working tree), validates an unmutated
-sandbox baseline passes, and runs the differential microtest, Z3 formal proof, and fuzz suites
+sandbox baseline passes, and runs the differential microtest and Z3 formal proof suites
 to prove a 100% genuine semantic kill rate (harness tracebacks never count as kills).
 Run bare: sbtenv/bin/python tools/mutate_lifter.py"""
 ###############
@@ -16,8 +16,7 @@ sys.path.insert(0, SBT_DIR)
 import gate  # noqa: E402
 
 JOBS = 8                                                               # parallel mutant workers
-HARNESS_ERR_RE = re.compile(r"\b(?:ImportError|ModuleNotFoundError|FileNotFoundError|SyntaxError|NameError|AttributeError)\b")
-KILL_RE = re.compile(r"\b(?:FAIL|FAILED|MISMATCH|counterexample|failed|mismatches|SIGFPE|SIGSEGV|SIGILL|SIGABRT)\b|died with", re.I)
+KILL_RE = re.compile(r" FAIL (?:\[\('(?:x[0-9]+|sp|NZCV|q[0-9]+|mem)',|counterexample: \[)")
 # (name, rel_file_in_sbt, target, replacement, oracle_cmd)
 MUTANTS: list[tuple[str, str, str, str, list[str]]] = [
     ("flags_add_l_drop_ci", "recompile.py",
@@ -117,13 +116,14 @@ def exec_oracle(td: str, sandbox_sbt: str, cmd: list[str]) -> subprocess.Complet
     return subprocess.run(argv, cwd=td, env=env, capture_output=True, text=True, timeout=120)
 
 def check_baseline() -> tuple[str, str]:
-    """Verify the unmutated sandbox executes microtest.py cleanly with exit 0."""
+    """Confirm each distinct oracle succeeds before attributing a failure to a mutation."""
     with tempfile.TemporaryDirectory(prefix="recask_mut_base_") as td:
         sb = os.path.join(td, "sbt")
         copy_sbt(td, sb)
-        r = exec_oracle(td, sb, ["sbt/microtest.py"])
-        if r.returncode != 0:
-            return "baseline_unmutated", "FAIL sandbox baseline exited %d: %s" % (r.returncode, (r.stderr or r.stdout)[-300:])
+        for cmd in sorted({tuple(spec[-1]) for spec in MUTANTS}):
+            r = exec_oracle(td, sb, list(cmd))
+            if r.returncode != 0:
+                return "baseline_unmutated", "FAIL %s exited %d: %s" % (" ".join(cmd), r.returncode, (r.stderr or r.stdout)[-300:])
         return "baseline_unmutated", "PASS (sandbox verified clean)"
 
 def run_mutant(spec: tuple[str, str, str, str, list[str]]) -> tuple[str, str]:
@@ -144,7 +144,8 @@ def run_mutant(spec: tuple[str, str, str, str, list[str]]) -> tuple[str, str]:
         combined = r.stdout + "\n" + r.stderr
         if r.returncode == 0:
             return name, "FAIL SURVIVED (%.1fs, oracle %s exited 0)" % (dt, " ".join(cmd))
-        if HARNESS_ERR_RE.search(r.stderr) or not KILL_RE.search(combined):
+        div_trap = name == "div_s32_drop_guard" and "  sdiv w INT_MIN/-1 FAIL translated SIGFPE" in r.stdout.splitlines()
+        if r.returncode != 1 or "Traceback" in r.stderr or "oracle faulted" in combined or not (div_trap or KILL_RE.search(r.stdout)):
             return name, "FAIL HARNESS-ERROR (%.1fs, rc=%d): %s" % (dt, r.returncode, combined.strip()[-250:])
         return name, "PASS (KILLED in %.1fs, rc=%d)" % (dt, r.returncode)
 
@@ -154,6 +155,7 @@ def run_mutant(spec: tuple[str, str, str, str, list[str]]) -> tuple[str, str]:
 T0 = time.time()
 BASE = check_baseline()
 print("%-26s %s" % BASE)
+if not BASE[1].startswith("PASS"): gate.finish([BASE])
 with concurrent.futures.ThreadPoolExecutor(max_workers=JOBS) as pool:
     MUT_VERDICTS = list(pool.map(run_mutant, MUTANTS))
 for _name, _v in MUT_VERDICTS:

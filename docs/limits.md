@@ -22,6 +22,8 @@ Instructions with no lifter case do not stop the build.
 
 ## Instructions
 
+- **FP16** — the supported scalar and vector forms are exercised in `sbt/cases_fp16.py`. Half-precision across-lane min/max reductions and reciprocal-step operations remain unsupported.
+
 - **No lifter case** — `FATAL: unsupported instruction at 0x...` when the instruction runs.
 - **SVE and SME** — an instruction with `z`, `p` or `za` registers, or an SVE-only operation, is lifted to a stop: `FATAL: SVE/SME instruction ... (this x86-64 host has no SVE/SME) at 0x...`. It does not count as unsupported, so it only matters if the program runs it.
 - **EL1 ID registers** — an `mrs` of `midr_el1`, `mpidr_el1`, `revidr_el1` or an `id_*_el1` register stops with `FATAL: EL1 system register read ...`.
@@ -54,7 +56,8 @@ The library function documents this switch as a runner option for windowed and G
 
 ## The output directory
 
-- **Portable output and `.app` bundles.** At startup `translated` looks for each `image<k>.bin` under `<exe_dir>/../Resources/recask/` (when packaged inside a `.app` bundle via `tools/bundle_app.py`), then next to `translated` (`<exe_dir>/`), and finally at its original build path; it stops with `FATAL: cannot open guest image` only if none of those exist. Moving `out/` or moving a packaged `.app` works without keeping the original build directory.
+- **Portable images** — Recask chooses a single directory using the first image. It searches the bundle’s `Contents/Resources/recask` directory, then beside the executable, then the recorded build path. Missing, truncated, oversized or mismatched files stop execution before initialization. Keep the complete image set with its executable. Regenerate older builds before using the new runtime headers.
+- **Application packaging** — choose an unused output path and keep the input, output and optional `--work` directory separate. An explicit work directory keeps a fresh `build-*` subdirectory for each invocation. Recask copies only images listed by that translation. It stages the app beside its destination, signs and verifies it unless `--no-sign` is set, and refuses to replace an existing destination.
 - **Fixed addresses.** `translated` maps the guest images from `0x200000000`, the C++ runtime at `0x400000000` to `0x420000000`, and the import slots at `0x1F0000000`; if any of that address space is taken, it stops with `FATAL: guest region is not free at 0x...`.
 - **CPU extensions.** The lifted code is compiled with `-mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mf16c -maes -mpclmul`.
 - **Stacks.** The guest main thread gets an 8 MB stack, and `translated` is linked with a 512 MB main-thread stack.

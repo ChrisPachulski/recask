@@ -607,8 +607,20 @@ int main(int argc, char** argv, char** envp) {
     void* b = map_at(IMG[k].lo, (size_t)IMG[k].size, PROT_READ | PROT_WRITE);
     FILE* f = open_guest_image(IMG[k].file);
     if (!f) die_name("cannot open guest image", IMG[k].file);
-    size_t got = fread(b, 1, (size_t)IMG[k].size, f); fclose(f);
+    size_t got = fread(b, 1, (size_t)IMG[k].size, f);
+    bool exact = fgetc(f) == EOF && !ferror(f);
+    fclose(f);
     if (got != IMG[k].size) die_name("short guest image", IMG[k].file);
+    CC_SHA256_CTX sha;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Init(&sha);
+    for (size_t off = 0; off < got;) {
+      CC_LONG n = (CC_LONG)(got - off > UINT32_MAX ? UINT32_MAX : got - off);
+      CC_SHA256_Update(&sha, (unsigned char*)b + off, n);
+      off += n;
+    }
+    CC_SHA256_Final(digest, &sha);
+    if (!exact || memcmp(digest, IMG[k].digest, sizeof digest)) die_name("mismatched guest image", IMG[k].file);
   }
   uint64_t* impv = (uint64_t*)calloc((size_t)NIMP + 1, 8);
   QFN = (void**)calloc((size_t)NIMP + 1, sizeof(void*));
@@ -651,6 +663,9 @@ int main(int argc, char** argv, char** envp) {
   g_init_only = getenv("GDYLD_INIT_ONLY") != nullptr;         /* run every image's +load and initializers, exit before main */
   g_argc = argc; g_argv = argv; g_envp = envp;
   istate = (unsigned char*)calloc((size_t)NIMG + 1, 1);
+  global_image = (unsigned char*)calloc((size_t)NIMG + 1, 1);
+  if (!istate || !global_image) die("image state allocation failed", NIMG);
+  for (int i = 0; i < NORDER; i++) global_image[ORDER[i]] = 1;
   try {
     init_from(0, c, st.top);                                  /* dependency order: +load methods, then initializers */
     if (g_init_only) {                                        /* no atexit / static destructors: they belong to a finished run */

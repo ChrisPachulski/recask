@@ -123,8 +123,15 @@ FastDone ==
   /\ fastPc' = "idle" /\ fastSeenMatch' = FALSE
   /\ UNCHANGED <<rtImp, rtSig, mEp, ic, mutPc, mutCnt, mutNextImp, mutNextSig, fillPc, fillEp, fillImp, fillSig, fastE, fastImp>>
 
+HostMutImp ==
+  /\ mutPc = "idle" /\ mutCnt < MaxMut
+  /\ rtImp' \in Imps \ {rtImp}
+  /\ mutCnt' = mutCnt + 1
+  /\ UNCHANGED <<rtSig, mEp, ic, mutPc, mutNextImp, mutNextSig, fillPc, fillEp, fillImp, fillSig,
+                 fastPc, fastE, fastImp, fastSeenMatch>>
+
 Next ==
-  \/ MutStart \/ MutApply \/ MutEnd
+  \/ MutStart \/ MutApply \/ MutEnd \/ HostMutImp
   \/ FillReadEp \/ FillReadImp \/ FillReadSig \/ FillPublish
   \/ FastLoad \/ FastCheckEp1 \/ FastLookup \/ FastCheckEp2 \/ FastDone
 

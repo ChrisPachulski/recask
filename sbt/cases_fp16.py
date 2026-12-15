@@ -21,7 +21,7 @@ def h8(xs: list[int]) -> tuple[int, int]:
 
 def fp16_case(name: str, body: str, regs: dict | None = None, vregs: dict | None = None, flags: bool = False) -> dict:
     """One ARMv8.2 FP16 microtest case with .arch armv8.2-a+fp16 preamble."""
-    c: dict = {"name": name, "asm": ".arch armv8.2-a+fp16\n" + body + "\nret"}
+    c: dict = {"v": True, "name": name, "asm": ".arch armv8.2-a+fp16\n" + body + "\nret"}
     if regs is not None: c["regs"] = regs
     if vregs is not None: c["vregs"] = vregs
     if flags: c["flags"] = True

@@ -242,7 +242,7 @@ def lift_addsub(ins: Any, m: str, ops: list, R: Any) -> str:
     if setf:
         out.append("  flags_add(c, %d, _a & 0x%xULL, _b & 0x%xULL, _ci);" % (dw, mask, mask))
     if not cmp:
-        rise = dk == "sp" and m == "add" and ops[ai].type == ARM64_OP_REG and reg_parts(ins.reg_name(ops[ai].reg))[0] == "sp" \
+        rise = dw == 64 and dk == "sp" and m == "add" and ops[ai].type == ARM64_OP_REG and reg_parts(ins.reg_name(ops[ai].reg))[0] == "sp" \
             and ops[bi].type == ARM64_OP_IMM                           # add sp, sp, #imm frees a frame: no sp publish needed
         out.append("  " + (wr(dk, di, dw, "_r").replace(" GD_SPW;", "") if rise else wr(dk, di, dw, "_r")))
     out.append("}")

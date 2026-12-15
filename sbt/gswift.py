@@ -7,7 +7,7 @@ witness table / heap destroyer reached from them. Writes out_dir/swift_gen.hpp. 
 # imports and constants
 ###############
 from __future__ import annotations
-import concurrent.futures, functools, hashlib, json, os, re, struct, subprocess
+import concurrent.futures, fcntl, functools, hashlib, json, os, re, struct, subprocess
 from typing import Any
 import gswift_iface
 from gswift_ir import (ABI_SIGS, SCALARS, closure_args, ir_functions, parse_spec, swiftc_flags, witness_pairs)
@@ -57,7 +57,7 @@ CORO_CONT = {"cc": "swift", "ret": [], "rx": "", "params": [{"t": "ptr", "a": ""
 def emit_ir(src: str, arch: str, sdk: str) -> str:
     """swiftc -O -emit-ir for one source and arch (cached by content); IR text."""
     os.makedirs(IR_CACHE, exist_ok=True)
-    key = hashlib.sha256((open(src).read() + arch + sdk).encode()).hexdigest()[:20]
+    key = hashlib.sha256((open(src).read() + arch + sdk + gswift_iface.toolchain_id(sdk)).encode()).hexdigest()[:20]
     out = os.path.join(IR_CACHE, "%s.%s.%s.ll" % (os.path.basename(src)[:-6], arch, key))
     if not os.path.isfile(out):
         tmp = out + ".%d.tmp" % os.getpid()                     # per process: parallel beds share this cache
@@ -77,8 +77,17 @@ def source_sigs(src: str, sdk: str) -> tuple[dict, dict, dict, list]:
     clo = {n: {str(i): s for i, s in m.items()} for n, m in closure_args(per["arm64"], funcs).items()}
     return funcs, wit, clo, bad
 
+def corpus_id(sources: list[str], sdk: str) -> str:
+    """Invalidate persistent signatures on compiler, SDK, generator or source changes."""
+    h = hashlib.sha256(gswift_iface.toolchain_id(sdk).encode())
+    for path in sources:
+        h.update(os.fsencode(path))
+        with open(path, "rb") as f: h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+
 def build_sigdb(sources: list[str], sdk: str, out: str) -> dict:
     """Merged database {'funcs', 'witness', 'closures', 'conflicts'} over the sources (two sources disagreeing on a symbol: dropped)."""
+    cache_id = corpus_id(sources, sdk)
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         per = list(pool.map(lambda s: source_sigs(s, sdk), sources))
     funcs: dict[str, Any] = {}
@@ -94,7 +103,7 @@ def build_sigdb(sources: list[str], sdk: str, out: str) -> dict:
             for i, s in m.items():
                 if clo.setdefault(n, {}).setdefault(i, s) != s: conflicts.append(n)
     funcs = {**{n: parse_spec(s) for n, s in ABI_SIGS.items()}, **funcs}
-    db = {"funcs": {n: s for n, s in sorted(funcs.items()) if n not in conflicts},
+    db = {"cache_id": cache_id, "funcs": {n: s for n, s in sorted(funcs.items()) if n not in conflicts},
           "witness": {n: s for n, s in sorted(wit.items()) if n not in conflicts},
           "closures": {n: m for n, m in sorted(clo.items()) if n not in conflicts}, "conflicts": sorted(set(conflicts)),
           "sources": [os.path.basename(s) for s in sources]}
@@ -106,10 +115,11 @@ def build_sigdb(sources: list[str], sdk: str, out: str) -> dict:
 @functools.lru_cache(maxsize=4)
 def sigdb(path: str = SIGDB) -> dict:
     """The corpus database (built first if missing), plus the interface-derived signatures (gswift_iface, written by augment) for names it lacks."""
-    if path == SIGDB and not os.path.isfile(path):                    # a tree without the database builds it from its corpus once
-        build_sigdb(CORPUS, subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True).stdout.strip(), path)
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     db = json.load(open(path)) if os.path.isfile(path) else {"funcs": {}, "witness": {}}
-    der = json.load(open(DERIVED)) if os.path.isfile(DERIVED) else {"funcs": {}, "witness": {}, "closures": {}}
+    if path == SIGDB and db.get("cache_id") != corpus_id(CORPUS, sdk):
+        db = build_sigdb(CORPUS, sdk, path)
+    der = read_derived(sdk)
     return {**db, "funcs": {**der["funcs"], **db["funcs"]}, "witness": {**der["witness"], **db.get("witness", {})},
             "closures": {**der.get("closures", {}), **db.get("closures", {})}}
 
@@ -120,21 +130,42 @@ def needed(images: list, names: list[str], db: dict) -> list[str]:
     want |= {r[:-2] + "Tj" for r in tq if r not in db["witness"] or r[:-2] + "Tj" not in db["funcs"]}
     return sorted(n for n in want if n not in db["funcs"])
 
+def derived_path(sdk: str) -> str:
+    """Independent snapshots prevent one SDK or generator from erasing another's entries."""
+    return os.path.splitext(DERIVED)[0] + "-" + gswift_iface.toolchain_id(sdk) + ".json"
+
+def read_derived(sdk: str) -> dict:
+    """Read a complete signature snapshot for this SDK."""
+    key = gswift_iface.toolchain_id(sdk)
+    path = derived_path(sdk)
+    if os.path.isfile(path):
+        with open(path) as f: data = json.load(f)
+        if data.get("cache_id") == key: return data
+    return {"cache_id": key, "funcs": {}, "witness": {}, "closures": {}}
+
+def merge_derived(sdk: str, got: dict, closures: dict) -> None:
+    """Serialize only the read-merge-replace step across parallel translators."""
+    path = derived_path(sdk)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        der = read_derived(sdk)
+        der["funcs"].update(got)
+        der["witness"].update({n[:-2] + "Tq": s for n, s in got.items() if n.endswith("Tj")})
+        der["closures"].update(closures)
+        tmp = path + ".tmp%d" % os.getpid()
+        with open(tmp, "w") as f: json.dump(der, f, indent=0, sort_keys=True)
+        os.replace(tmp, path)
+
 def augment(images: list, names: list[str], sdk: str) -> list[str]:
     """gdyld hook, before any bridge is generated: derive the missing signatures from the SDK interfaces (gswift_iface), add them to DERIVED, witness rows for their requirements; report lines."""
     db = sigdb()
     want = needed(images, names, db)
     res = gswift_iface.derive(want, sdk) if want else {}
     got = {n: r[0] for n, r in res.items() if r[0]}
-    der = json.load(open(DERIVED)) if os.path.isfile(DERIVED) else {"funcs": {}, "witness": {}, "closures": {}}
-    funcs = {**der["funcs"], **got}
-    wit = {**der["witness"], **{n[:-2] + "Tq": s for n, s in funcs.items() if n.endswith("Tj")}}
-    clo = {**der.get("closures", {}), **{n: r[2] for n, r in res.items() if r[0] and r[2]}}
     if got:
-        os.makedirs(os.path.dirname(DERIVED), exist_ok=True)
-        json.dump({"funcs": funcs, "witness": wit, "closures": clo}, open(DERIVED + ".tmp%d" % os.getpid(), "w"), indent=0, sort_keys=True)
-        os.replace(DERIVED + ".tmp%d" % os.getpid(), DERIVED)       # ponytail: one SDK per machine; key the file by SDK if that changes
-        getattr(sigdb, "cache_clear", lambda: None)()                  # a bed may replace sigdb with its own database
+        merge_derived(sdk, got, {n: r[2] for n, r in res.items() if r[0] and r[2]})
+        getattr(sigdb, "cache_clear", lambda: None)()
     miss = sorted(n for n, r in res.items() if not r[0])
     return ["swift-iface: %d signatures missing from the corpus, %d derived from the SDK interfaces, %d not derivable (stay loud): %s" % (
         len(want), len(got), len(miss), "; ".join("%s (%s)" % (n, res[n][1][:80]) for n in miss))]
