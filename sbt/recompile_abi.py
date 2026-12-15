@@ -495,10 +495,12 @@ def localize(parts: list[tuple[int, str]], edges: list, entries: list[int], regs
         if not cs: return ""
         if not sites or n not in sites: return "\n#if !GD_ABI\n%s\n#endif\n" % "".join("%s=%s; " % (r, field_of(r)) for r in cs)
         return "".join("\n#if !GD_ABI || (GDA_O_%x >> %d & 1)\n%s=%s;\n#endif\n" % (sites[n][1], CS_ORDER.index(LOCAL_BIT[r]), r, field_of(r)) for r in cs)
-    reload_of = lambda n, sc: reload + ("\n#if !GD_ABI%s\n%s\n#endif\n" % (sc, rest) if rest else "") + cs_of(n)
     site = {i: " || defined(GDA_%s_%x)" % ("X" if r[0] == "d" else "G", r[1]) for i, r in (sites or {}).items()}   # its callee breaks the contract
     full = " " + "".join("%s=%s; " % (n, field_of(n)) for n in names)
-    late_of = lambda n: reload + rest + cs_of(n) if split else full
+    def reload_of(n: int) -> str:
+        if not split: return full
+        if n in late: return reload + rest
+        return reload + ("\n#if !GD_ABI%s\n%s\n#endif\n" % (site.get(n, ""), rest) if rest else "")
     back = "!GD_ABI || defined(GDA_RET_%x)" % insns[0].address         # this function's callers read registers past its results
     own = "GD_ABI && defined(GDA_K_%x)" % insns[0].address             # this function may leave its callee-saved registers in the CPU struct
     exit_cs = lambda mask: "\n#if %s\n%s\n#endif\n" % (own, spill_of(mask & ABI_CS, "")) if split and mask & ABI_CS else ""
@@ -506,15 +508,25 @@ def localize(parts: list[tuple[int, str]], edges: list, entries: list[int], regs
     start = insns[0].address
     body = []
     for n, t in parts:
+        restore = reload_of(n) if RELOAD in t else ""
         if "GD_SPILL" in t:
             dn = None if n < 0 else din[n]
             mask = every if dn is None else dn | writes[n]
+            if RELOAD in t and split and cs and "#ifdef GDL_" in t and "GD_ICALL(_t);" in t:
+                # GD_LEAF either executes a non-callback libc operation or falls through to
+                # the original dispatch. Only dispatch can observe or change saved registers.
+                # dirty_in keeps these live across the fast path until the next spill.
+                save = abi_split(mask & ABI_CS, 0, "", True, "!GD_ABI" + site.get(n, ""))
+                t = t.replace("GD_ICALL(_t);", "{ " + save + "GD_ICALL(_t);" + cs_of(n) + " }")
+                mask &= ~ABI_CS
+            elif RELOAD in t:
+                restore += cs_of(n)
             def _sub(m: re.Match[str], mask: int = mask, n: int = n, t: str = t) -> str:
                 return (abi_split(mask, ABI_OUT if m.group(1) == "R" else ~ABI_CS if n in late else ABI_IN, flag_wrap(m.group(1) or "", start),
                                   split, (back if m.group(1) == "R" or TAIL in t else "!GD_ABI") + site.get(n, ""))
                         + (exit_cs(mask) if m.group(1) == "R" or TAIL in t else ""))
             t = SPILL_MARK.sub(_sub, t)
-        body.append(t.replace(RELOAD, late_of(n) if n in late else reload_of(n, site.get(n, ""))).replace(TAIL, "return;") if "GD_" in t else t)
+        body.append(t.replace(RELOAD, restore).replace(TAIL, "return;") if "GD_" in t else t)
     return "\n".join(body), "".join("  %s %s=%s;\n" % (local_type(n), n, field_of(n)) for n in names), facts
 
 def cs_keep(t: str, mask: int, start: int) -> str:

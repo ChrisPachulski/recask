@@ -60,6 +60,7 @@ Calls with extra requirements publish dirty registers and reload caller-saved va
 The caller reloads a callee-saved register when the target can change it.
 
 Indirect calls with a proven constant target use that target's requirements. Writable pointer slots and unresolved branches use the combined requirements of potential guest targets.
+When an import stub still points at a recognized inline libc helper and tracing is off, the caller can keep callee-saved registers in locals across that operation. The helper cannot call back into guest code or change those registers. A rewritten slot or an active diagnostic uses the normal dispatch path with its register transfers.
 The analysis treats a guest image without register facts conservatively. It includes relative Objective-C method pointers in both the register and flag analyses.
 An image keeps full register sync at every call when one of its functions that breaks the contract can be reached through a pointer or an export (an indirect call cannot tell), when it links a Swift library (Swift passes self, errors and async contexts in x20, x21 and x22), or when `GDYLD_ABI=0` is set.
 Functions with resume points also keep every store and reload, so the C++ unwinder and `longjmp` find callee-saved registers in the CPU struct.
@@ -78,6 +79,8 @@ The output directory also receives these generated files:
 
 clang compiles the chunks for x86-64 at `-O2` and `host.cpp` as Objective-C++ at `-O1`, at most 8 at a time, and links `translated` with a 512 MB main-thread stack.
 Chunk objects go through a content-addressed cache keyed by the compiler version, the SDK build, the compile flags and the source text, in `sbt/build/objcache` or `GDYLD_OBJCACHE`.
+The compiler receives inline import addresses only for the stubs referenced in that chunk. Changing a referenced address invalidates the cached object. Other chunks can reuse their objects when the shared image header is unchanged.
+Images with full register synchronization omit the inactive register masks from that header.
 `compile_stats.json` records each compile's seconds and peak memory.
 `host_link_cmds.json` keeps the `host.cpp` compile and link commands, which `tools/relink_host.py` reruns after a change to the host runtime headers.
 A host dylib that the program loads through `@loader_path` or `@executable_path` gets a link inside the output directory. Recask rejects paths that traverse a parent, cross a symlinked directory or collide with another entry. A link to the same target can be reused.

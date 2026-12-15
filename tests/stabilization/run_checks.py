@@ -4,7 +4,7 @@ Run with sbtenv/bin/python tests/stabilization/run_checks.py."""
 # imports and constants
 ###############
 from __future__ import annotations
-import concurrent.futures, contextlib, io, subprocess, sys, tempfile
+import concurrent.futures, contextlib, io, struct, subprocess, sys, tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -90,6 +90,62 @@ def swift_cache(tmp: Path) -> None:
             probes = list(pool.map(lambda _: gswift.gswift_iface.compile_ir("public func same() {}", "arm64", sdk), range(8)))
         assert probes[0][0] and len(set(probes)) == 1, probes[0][1]
 
+def leaf_dispatch(tmp: Path) -> None:
+    """A dirty x19 survives an inline call and reaches both redirected and instrumented calls."""
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    md.detail = True
+    # mov x19, x1 / bl stub / add x0, x19, x0 / ret
+    insns = list(md.disasm(struct.pack("<4I", 0xaa0103f3, 0x9400003f, 0x8b000260, 0xd65f03c0), 0))
+    body, unsupported, *_ = recompile.lift_function_x(insns, {0}, "probe", ic=True, abi=True, stubs={256: 16})
+    assert not unsupported
+    src = tmp / "dispatch.c"
+    src.write_text(recompile.C_PRELUDE + """
+#undef GUEST_BASE
+#define GUEST_BASE ((uintptr_t)&slot - 16)
+static uint64_t slot;
+const GPair gd_nopair = {1, 0};
+int gd_imp_slow;
+void gd_icall_slow(CPU *c, uint64_t t, const GPair **ic) {
+    if (c->X[19] != 41) __builtin_trap();
+    c->X[19] += t;
+    c->X[0] = 10;
+}
+""" + body + """
+int main(void) {
+    CPU c = {0};
+    c.X[1] = 41;
+    for (int i=0; i<3; i++) {
+        c.X[0] = (uintptr_t)"abc";
+        c.X[19] = 0;
+        slot = i == 1 ? 5 : 3;
+        gd_imp_slow = i == 2;
+        probe(&c);
+        if (c.X[19] != (i ? 41 + slot : 41) || c.X[0] != (i ? 51 + slot : 44)) return 1+i;
+    }
+    return 0;
+}
+""")
+    exe = tmp / "dispatch"
+    flags = gdyld.leaf_flags(str(src), {16: (3, "_strlen")})
+    subprocess.run(["clang", "-arch", "x86_64", *gdyld.CHUNK_CFLAGS, *flags, str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+def cache_dependencies(tmp: Path) -> None:
+    """Unused slots and inactive register masks share objects. Active changes require recompilation."""
+    assert gdyld.flags_header(False, set(), set(), abi=False, xd={42}) == gdyld.flags_header(False, set(), set(), abi=False)
+    assert gdyld.flags_header(False, set(), set(), abi=True, xd={42}) != gdyld.flags_header(False, set(), set(), abi=True)
+    src = tmp / "leaf.c"
+    src.write_text("#define GD_LEAF(addr, body) addr\n#ifdef GDL_10\nunsigned long f(void) { return GDL_10; }\n#endif\n")
+    for slot, unrelated, hit in ((1, 3, False), (1, 4, True), (2, 4, False)):
+        args = gdyld.leaf_flags(str(src), {16: (slot, "_strlen"), 32: (unrelated, "_strcmp")})
+        result = gdyld.cached_compile(gdyld.c_compile_cmd(str(src), args))
+        assert result.returncode == 0 and (result.rss == 0) == hit, result.stderr
+        driver = tmp / "caller.c"
+        driver.write_text("unsigned long f(void); int main(void) {return f() != %d;}" % slot)
+        exe = tmp / "caller"
+        subprocess.run(["clang", "-arch", "x86_64", str(driver), str(src) + ".o", "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
 def checks(tmp: Path) -> None:
     """Run regressions in an isolated directory."""
     assert gate_status([("x", "FAIL"), ("x", "PASS")]) == 1
@@ -120,6 +176,7 @@ def checks(tmp: Path) -> None:
             err, _ = gdyld.compile_all(str(tmp), units, [], "unused")
             assert expected in gdyld.link_errors(err), expected
     with patch.object(gdyld, "OBJ_CACHE", str(tmp / "objects")):
+        cache_dependencies(tmp)
         for folder, value, hit in (("first", 1, False), ("second", 1, True), ("third", 2, False)):
             d = tmp / folder
             d.mkdir()
@@ -159,6 +216,7 @@ def checks(tmp: Path) -> None:
     exe = tmp / "varargs"
     subprocess.run(["clang", "-O1", str(Path(__file__).with_name("varargs.c")), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+    leaf_dispatch(tmp)
     cross_chunk(tmp)
     swift_cache(tmp)
 

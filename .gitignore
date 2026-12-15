@@ -35,3 +35,6 @@ implementation-notes.md
 SPEC.md
 REVIEW.md
 VERIFICATION.md
+
+# macOS Finder metadata
+.DS_Store
