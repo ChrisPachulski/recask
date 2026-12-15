@@ -108,6 +108,15 @@ def checks(tmp: Path) -> None:
     with patch.object(gdyld, "run_timed", return_value=SimpleNamespace(returncode=1, stderr="", secs=0, rss=0)):
         assert gdyld.compile_all(str(tmp), ["host.cpp"], [], "unused")[0]
         assert gdyld.compile_all(str(tmp), [], [], "unused")[0]
+    # Deep build paths and template notes can push the primary diagnostic out of the display tail.
+    for units, message, expected in (
+        (["host.cpp"], "static assertion failed due to requirement 'false': GDYLD_LINK_ERROR: invalid ABI", "invalid ABI"),
+        ([], '"_missing_symbol", referenced from', "_missing_symbol"),
+    ):
+        failure = SimpleNamespace(returncode=1, stderr=message + "\n" + "note: template expansion\n" * 200, secs=0, rss=0)
+        with patch.object(gdyld, "run_timed", return_value=failure):
+            err, _ = gdyld.compile_all(str(tmp), units, [], "unused")
+            assert expected in gdyld.link_errors(err), expected
     with patch.object(gdyld, "OBJ_CACHE", str(tmp / "objects")):
         for folder, value, hit in (("first", 1, False), ("second", 1, True), ("third", 2, False)):
             d = tmp / folder

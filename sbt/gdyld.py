@@ -1040,11 +1040,11 @@ def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flag
         results = list(pool.map(lambda c: cached_compile(c) if c[-3].endswith((".c", ".cc", "_eh.cpp")) else run_timed(c), cmds))
     stats = [(os.path.basename(c[-3]), r.secs, r.rss) for c, r in zip(cmds, results)]
     bad = [r for r in results if r.returncode]
-    if bad: return "compiler exited %d: %s" % (bad[0].returncode, bad[0].stderr[-3000:]), stats
+    if bad: return "compiler exited %d: %s" % (bad[0].returncode, bad[0].stderr), stats
     lk = [CLANGXX, "-arch", "x86_64"] + SAN_HOST_FLAGS + [u + ".o" for u in units] + link_flags + ["-Wl,-stack_size," + HOST_MAIN_STACK, "-o", exe]
     json.dump({"host": next((c for c in cmds if c[-3].endswith("host.cpp")), []), "link": lk}, open(os.path.join(out_dir, "host_link_cmds.json"), "w"))
     r = run_timed(lk)                                                 # host_link_cmds.json: tools/relink_host.py redoes these two steps
-    return ("linker exited %d: %s" % (r.returncode, r.stderr[-3000:]) if r.returncode else ""), stats + [("link", r.secs, r.rss)]
+    return ("linker exited %d: %s" % (r.returncode, r.stderr) if r.returncode else ""), stats + [("link", r.secs, r.rss)]
 
 BUILD_NAME = re.compile(r"(?:translated|gen|host_link_cmds\.json|compile_stats\.json|(?:host\.cpp|gd_disp\.c)(?:\.o)?|"
                         r"(?:bridge|layout|gdyld_gen|swift_gen)\.hpp|gd_flags_\d+\.h|image\d+(?:\.bin|_[\w]+\.c(?:c|pp)?(?:\.o)?))", re.I)
@@ -1195,7 +1195,9 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     t1 = time.time()
     err, stats = compile_all(out_dir, units, link_flags, exe, (v8_host_flags(sdk, gen) if v8 else []) + [f for _e, fl, _r in ext_out for f in fl] or None, unit_flags)
     json.dump(stats, open(os.path.join(out_dir, "compile_stats.json"), "w"))
-    if link_errors(err): raise LookupError("gdyld link: " + link_errors(err))
+    # Classify the complete diagnostics before trimming the report for callers.
+    if reason := link_errors(err): raise LookupError("gdyld link: " + reason)
+    if len(err) > 3000: err = err[:1500] + "\n...\n" + err[-1500:]
     report.append("init order: %s | %d initializers | TLV images %d | instructions lifted %d | resumable functions %d"
                   % ([os.path.basename(images[i]["path"]) for i in order], len(inits), len(tlvs), ninsn, nres))
     return {"exe": exe, "images": files, "report": report, "error": err, "unsupported": unsupported, "classes": classes, "stats": stats,
