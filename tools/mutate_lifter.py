@@ -30,15 +30,15 @@ MUTANTS: list[tuple[str, str, str, str, list[str]]] = [
     ("fused_sub_lt_le", "recompile.py",
      '12: "(S)gf_a<(S)gf_b"',
      '12: "(S)gf_a<=(S)gf_b"',
-     ["tests/formal/verify_lifter_z3.py"]),
+     ["tests/formal/verify_lifter_z3.py", "--group=fused_int"]),
     ("fused_fp_eq_ne", "recompile.py",
      '1: "gf_fa==gf_fb"',
      '1: "!(gf_fa==gf_fb)"',
-     ["tests/formal/verify_lifter_z3.py"]),
+     ["tests/formal/verify_lifter_z3.py", "--group=fused_fp"]),
     ("rev32_swap_halves_z3", "recompile.py",
      "((uint64_t)__builtin_bswap32((uint32_t)(x>>32))<<32)|__builtin_bswap32((uint32_t)x)",
      "((uint64_t)__builtin_bswap32((uint32_t)x)<<32)|__builtin_bswap32((uint32_t)(x>>32))",
-     ["tests/formal/verify_lifter_z3.py"]),
+     ["tests/formal/verify_lifter_z3.py", "--group=scalar_bitops"]),
     ("rev32_swap_halves_uc", "recompile.py",
      "((uint64_t)__builtin_bswap32((uint32_t)(x>>32))<<32)|__builtin_bswap32((uint32_t)x)",
      "((uint64_t)__builtin_bswap32((uint32_t)x)<<32)|__builtin_bswap32((uint32_t)(x>>32))",
@@ -113,7 +113,8 @@ def exec_oracle(td: str, sandbox_sbt: str, cmd: list[str]) -> subprocess.Complet
         dst_script = os.path.join(dst_dir, os.path.basename(cmd[0]))
         shutil.copy2(os.path.join(ROOT, cmd[0]), dst_script)
         argv = [PY, dst_script] + cmd[1:]
-    return subprocess.run(argv, cwd=td, env=env, capture_output=True, text=True, timeout=120)
+    # A deliberately faulting batch retries each snippet standalone on the shared Intel runner.
+    return subprocess.run(argv, cwd=td, env=env, capture_output=True, text=True, timeout=300)
 
 def check_baseline() -> tuple[str, str]:
     """Confirm each distinct oracle succeeds before attributing a failure to a mutation."""

@@ -1,7 +1,7 @@
 """Formal SMT bitvector and IEEE-754 proofs for recask's lifter semantics using Z3: proves AddWithCarry/flags_add
 (32/64-bit), all 70 compare-branch fusion rules read live from sbt/recompile.FUSED, NEON saturating/rounding helpers
 (n_sqshl, n_srshl, n_urshl, n_sats/n_satu, n_sqdmulh, n_sqrdmulh), scalar bitops/bitfields/division, and FP NaN helpers.
-Run bare: sbtenv/bin/python tests/formal/verify_lifter_z3.py"""
+Run bare for every proof or select one mutation oracle with --group=<name>."""
 ###############
 # imports and constants
 ###############
@@ -363,7 +363,15 @@ def verify_scalar_fp_nan() -> list[tuple[str, str]]:
 ###############
 # run
 ###############
-VERDICTS = verify_flags_add() + verify_fused_int() + verify_fused_fp() + verify_neon_saturating() + verify_scalar_bitops() + verify_scalar_bitfields() + verify_scalar_fp_nan()
+GROUPS = {"flags_add": verify_flags_add, "fused_int": verify_fused_int, "fused_fp": verify_fused_fp,
+          "neon_saturating": verify_neon_saturating, "scalar_bitops": verify_scalar_bitops,
+          "scalar_bitfields": verify_scalar_bitfields, "scalar_fp_nan": verify_scalar_fp_nan}
+if len(sys.argv) == 1:
+    VERDICTS = [row for verify in GROUPS.values() for row in verify()]
+elif len(sys.argv) == 2 and sys.argv[1].startswith("--group=") and sys.argv[1][8:] in GROUPS:
+    VERDICTS = GROUPS[sys.argv[1][8:]]()
+else:
+    raise SystemExit("expected --group=<name> from " + ", ".join(GROUPS))
 for _name, _v in VERDICTS:
     print("%-28s %s" % (_name, _v))
 gate.finish(VERDICTS)
