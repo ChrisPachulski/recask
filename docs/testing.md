@@ -51,6 +51,11 @@ The shared gate rejects duplicate identifiers and empty result sets. The adversa
 | `m4a_ix` | `tests/m4a_adv/run_ix.py` | Interior entry points, sorted chunk lookup tables, cross-chunk declarations, and `dlsym` calls into the main image. |
 | `m4a_ui2` | `tests/m4a_adv/run_ui2.py` | Additional UI-guard routes including stops inside `+load` and constructors under `GDYLD_INIT_ONLY`. |
 
+## Swift performance measurement
+
+The Swift case `a24_vwt_loop` checks output and limits the translated/native ratio to 10×.
+It compares instructions retired when both programs report positive counts. On runners without those counters it compares the median of three paired CPU-time ratios over eight million iterations per run. Each pair must also match output and exit successfully. The log names the metric.
+
 ## Your own beds
 
 `tools/beds_local.txt` is optional and ignored by git.

@@ -47,7 +47,11 @@ def run_exe(argv: list[str]) -> tuple[int, str, str]:
 def compare(native: str, translated: str, extra: list[str]) -> str:
     """One verdict for one argument list."""
     oracle = [run_exe([native] + extra) for _ in range(3)]
-    if len({(r[0], r[1]) for r in oracle}) != 1: return "UNSTABLE-ORACLE %s" % [(r[0], r[1][-200:]) for r in oracle]
+    if len({(r[0], r[1]) for r in oracle}) != 1: return "UNSTABLE-ORACLE %s" % [(r[0], r[1][-200:], r[2][-500:]) for r in oracle]
+    if os.path.basename(native) == "c1_cfuncs":
+        rc, out, err = oracle[0]
+        if rc or "dispatch finalizer 31, specific destructors 11\n" not in out or not out.endswith("run loop source: schedule 1 perform 3 cancel 1\n"):
+            return "ORACLE-FAIL exit %d %s %s" % (rc, out[-400:], err[-500:])
     got = run_exe([translated] + extra)
     if gate.same(got, oracle[0]): return "MATCH (exit %d, %d lines)" % (got[0], len(got[1].splitlines()))
     diff = "".join(difflib.unified_diff(oracle[0][1].splitlines(True), got[1].splitlines(True), "native", "translated", n=0))

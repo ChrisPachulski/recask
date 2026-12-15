@@ -5,7 +5,7 @@ in its corpus); MATCH when stdout + exit equal the oracle's. A companion <name>.
 # imports and constants
 ###############
 from __future__ import annotations
-import difflib, glob, os, subprocess, sys, time
+import difflib, glob, os, resource, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LANE = os.path.dirname(os.path.dirname(HERE))
@@ -21,7 +21,7 @@ ARGS = [a for a in sys.argv[1:] if a != "--corpus"]
 NAMES = ARGS or [os.path.basename(p)[:-6] for p in sorted(glob.glob(os.path.join(HERE, "a*.swift")))]
 BUILD = os.path.join(HERE, "build_corpus" if CORPUS_MODE else "build")
 ADV_SIGDB = os.path.join(HERE, "swift_sigs_adv.json")
-INSN_BOUND = {"a24_vwt_loop": 10}                             # test -> max translated / native instructions retired (whole process)
+PERF_BOUND = {"a24_vwt_loop": 10}                             # whole-process translated/native ratio
 
 ###############
 # functions
@@ -55,13 +55,41 @@ def run_exe(exe: str) -> tuple[int, str, str]:
     except subprocess.TimeoutExpired:
         return -999, "", "TIMEOUT"
 
-def insns(exe: str) -> int:
+def insns(exe: str, expected: str) -> int:
     """Instructions retired by one run (/usr/bin/time -l), the fewer of two runs; 0 when the count is missing."""
     got = []
     for _ in range(2):
         r = subprocess.run(["/usr/bin/time", "-l", exe], capture_output=True, text=True, timeout=RUN_TIMEOUT, errors="replace", cwd=os.path.dirname(exe))
-        got += [int(l.split()[0]) for l in r.stderr.splitlines() if l.strip().endswith("instructions retired")]
+        if r.returncode or r.stdout != expected:
+            raise RuntimeError("instruction sample failed or changed output: %s" % r.stderr[-500:])
+        got += [int(l.split()[0]) for l in r.stderr.splitlines() if l.strip().endswith("instructions retired") and int(l.split()[0]) > 0]
     return min(got) if got else 0
+
+def child_cpu() -> float:
+    """User and system CPU seconds for reaped children of this serial test runner."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+def cpu_sample(exe: str) -> tuple[float, str]:
+    """Use a longer VWT loop so startup and timer resolution have less influence."""
+    start = child_cpu()
+    r = subprocess.run([exe, "8000000"], capture_output=True, text=True, timeout=RUN_TIMEOUT, cwd=os.path.dirname(exe))
+    seconds = child_cpu() - start
+    if r.returncode or seconds <= 0 or not r.stdout:
+        raise RuntimeError("invalid CPU sample: exit %d, %.6fs, %s" % (r.returncode, seconds, r.stderr[-500:]))
+    return seconds, r.stdout
+
+def performance(native: str, translated: str, expected: str) -> tuple[float, str]:
+    """Keep the instruction check where available, otherwise compare three pairs of CPU samples."""
+    nat, tr = insns(native, expected), insns(translated, expected)
+    if nat and tr: return tr / nat, "instructions"
+    ratios = []
+    for _ in range(3):
+        base, want = cpu_sample(native)
+        elapsed, actual = cpu_sample(translated)
+        if actual != want: raise RuntimeError("CPU sample output mismatch")
+        ratios.append(elapsed / base)
+    return statistics.median(ratios), "CPU time (instruction counts unavailable)"
 
 def save(out: str, tag: str, r: tuple[int, str, str]) -> None:
     open(os.path.join(out, tag + ".txt"), "w").write("exit %d\n--- stdout\n%s--- stderr\n%s" % r)
@@ -85,12 +113,12 @@ def verdict(name: str) -> str:
     info = "gdyld %.0f s, %s, unsupported insns %d" % (time.time() - t0, sw, len(res["unsupported"]))
     got = run_exe(res["exe"])
     save(out, "translated", got)
-    if gate.same(got, oracle[0]) and name in INSN_BOUND:
-        nat, tr = insns(x86), insns(res["exe"])
-        ratio = tr / nat if nat and tr else float("inf")
-        if ratio > INSN_BOUND[name]:
-            return "SLOW translated %d / native %d instructions = %.1fx, bound %dx | %s" % (tr, nat, ratio, INSN_BOUND[name], info)
-        info += ", instructions %.1fx native (bound %dx)" % (ratio, INSN_BOUND[name])
+    if gate.same(got, oracle[0]) and name in PERF_BOUND:
+        if got[0]: return "PERF-FAIL unexpected exit %d" % got[0]
+        try: ratio, metric = performance(x86, res["exe"], got[1])
+        except (RuntimeError, subprocess.TimeoutExpired) as exc: return "PERF-FAIL %s" % exc
+        info += ", %s %.1fx native (bound %dx)" % (metric, ratio, PERF_BOUND[name])
+        if ratio > PERF_BOUND[name]: return "SLOW " + info
     if gate.same(got, oracle[0]):
         return "MATCH (exit %d, %d lines) | %s" % (got[0], len(got[1].splitlines()), info)
     diff = "".join(difflib.unified_diff(oracle[0][1].splitlines(True), got[1].splitlines(True), "native", "translated"))

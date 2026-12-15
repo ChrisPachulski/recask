@@ -1,6 +1,6 @@
 // Performance: a guest loop that copies and destroys existentials of guest classes 200k times. Each copy and destroy goes
 // through the value witness table every Swift class metadata shares ($sBoWV, host libswiftCore), so the guest calls the
-// same few host functions through a pointer over and over (run_swift_adv.py INSN_BOUND: translated / native instructions).
+// same few host functions through a pointer over and over (run_swift_adv.py PERF_BOUND).
 protocol Shape { func area() -> Int }
 final class Sq: Shape { let s: Int; init(_ s: Int) { self.s = s }; func area() -> Int { s &* s } }
 final class Rect: Shape { let w: Int, h: Int; init(_ w: Int, _ h: Int) { self.w = w; self.h = h }; func area() -> Int { w &* h } }

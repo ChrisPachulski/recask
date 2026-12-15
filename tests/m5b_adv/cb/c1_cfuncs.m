@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,9 +65,10 @@ static pthread_key_t key;
 static volatile int key_dtor_ran, key_dtor_main;
 static void key_dtor(void* v) { key_dtor_ran = (int)(long)v; key_dtor_main = pthread_main_np(); }
 static void* key_thread(void* p) { pthread_setspecific(key, (void*)77); return NULL; }
-static volatile int fin_ran, spec_dtor;
-static void q_fin(void* ctx) { fin_ran = *(int*)ctx; }
-static void spec_free(void* ctx) { spec_dtor += (int)(long)ctx; }
+static atomic_int fin_ran, spec_dtor;
+static dispatch_semaphore_t callbacks;
+static void q_fin(void* ctx) { atomic_store(&fin_ran, *(int*)ctx); dispatch_semaphore_signal(callbacks); }
+static void spec_free(void* ctx) { atomic_fetch_add(&spec_dtor, (int)(long)ctx); dispatch_semaphore_signal(callbacks); }
 static int notes, note_main;
 static void note_cb(CFNotificationCenterRef c, void* obs, CFNotificationName name, const void* obj, CFDictionaryRef info) {
   notes += (int)CFDictionaryGetCount(info) + *(int*)obs; note_main = pthread_main_np();
@@ -81,7 +83,7 @@ static volatile sig_atomic_t got_sig, sig_main;
 static void on_usr1(int s) { got_sig = s; sig_main = pthread_main_np(); }
 static void* raiser(void* p) { pthread_kill(*(pthread_t*)p, SIGUSR1); return NULL; }
 // CFRunLoopSource version 0 on a background thread's run loop, signalled from the main thread
-static CFRunLoopRef bg_rl; static int src_sched, src_perf, src_cancel; static dispatch_semaphore_t ready, done;
+static CFRunLoopRef bg_rl; static int src_sched, src_perf, src_cancel; static dispatch_semaphore_t ready, wake_complete;
 static void s_sched(void* info, CFRunLoopRef rl, CFStringRef mode) { src_sched++; }
 static void s_cancel(void* info, CFRunLoopRef rl, CFStringRef mode) { src_cancel++; }
 static void s_perform(void* info) { src_perf += *(int*)info; CFRunLoopStop(CFRunLoopGetCurrent()); }
@@ -91,7 +93,9 @@ static void* bg_loop(void* src) {
   dispatch_semaphore_signal(ready);
   CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, false);
   CFRunLoopRemoveSource(bg_rl, (CFRunLoopSourceRef)src, kCFRunLoopDefaultMode);
-  dispatch_semaphore_signal(done);
+  // Signalling the source can let this thread finish before the caller enters CFRunLoopWakeUp.
+  // Keep the thread and its borrowed run loop alive until the main thread has finished waking it.
+  dispatch_semaphore_wait(wake_complete, DISPATCH_TIME_FOREVER);
   return NULL;
 }
 
@@ -193,6 +197,7 @@ int main(void) {
     printf("pthread key destructor: value %d on main %d\n", key_dtor_ran, key_dtor_main);
     // dispatch finalizer and queue-specific destructor, called when the queue goes away
     int fin_val = 31;
+    callbacks = dispatch_semaphore_create(0);
     dispatch_queue_t q = dispatch_queue_create("gd.q", NULL);
     dispatch_set_context(q, &fin_val); dispatch_set_finalizer_f(q, q_fin);
     static char spec_key;
@@ -200,8 +205,8 @@ int main(void) {
     dispatch_queue_set_specific(q, &spec_key, (void*)6, spec_free);     // replacing runs the first destructor
     dispatch_sync(q, ^{ printf("queue specific in queue: %ld\n", (long)dispatch_get_specific(&spec_key)); });
     q = nil;
-    for (int i = 0; i < 200 && !fin_ran; i++) usleep(5000);
-    printf("dispatch finalizer %d, specific destructors %d\n", fin_ran, spec_dtor);
+    for (int i = 0; i < 3; i++) dispatch_semaphore_wait(callbacks, DISPATCH_TIME_FOREVER);
+    printf("dispatch finalizer %d, specific destructors %d\n", atomic_load(&fin_ran), atomic_load(&spec_dtor));
     // CFNotificationCenter observer called on the posting thread
     int add = 1000;
     CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), &add, note_cb, CFSTR("gd.note"), NULL,
@@ -220,12 +225,12 @@ int main(void) {
     int inc = 3;
     CFRunLoopSourceContext sc = {0, &inc, NULL, NULL, NULL, NULL, NULL, s_sched, s_cancel, s_perform};
     CFRunLoopSourceRef src = CFRunLoopSourceCreate(NULL, 0, &sc);
-    ready = dispatch_semaphore_create(0); done = dispatch_semaphore_create(0);
-    pthread_create(&t, NULL, bg_loop, (void*)src);
-    dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    ready = dispatch_semaphore_create(0); wake_complete = dispatch_semaphore_create(0);
+    if (pthread_create(&t, NULL, bg_loop, (void*)src)) return 2;
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
     CFRunLoopSourceSignal(src); CFRunLoopWakeUp(bg_rl);
-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-    pthread_join(t, NULL);
+    dispatch_semaphore_signal(wake_complete);
+    if (pthread_join(t, NULL)) return 3;
     printf("run loop source: schedule %d perform %d cancel %d\n", src_sched, src_perf, src_cancel);
     CFRelease(src);
   }
