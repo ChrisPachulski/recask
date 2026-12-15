@@ -17,9 +17,9 @@ RUNTIME_LOAD = {"/usr/lib/libunwind.1.dylib": 0x400000000, "/usr/lib/libc++abi.1
                 "/usr/lib/libc++.1.dylib": 0x420000000}               # fixed bases: runtime chunks are identical in every program
 LIBSYSTEM, LIBUNWIND = "/usr/lib/libSystem.B.dylib", "/usr/lib/libunwind.1.dylib"   # libSystem re-exports the unwinder
 LC_SYMTAB, N_TYPE, N_SECT, N_STAB, N_EXT = 0x2, 0x0E, 0x0E, 0xE0, 0x01
-# ASan processes can already have host mappings around 0x202000000 at startup.
-# Keep the ordinary layout unchanged and retain the runtime's exact-address check.
-GUEST_BASE = 0x240000000 if os.environ.get("GDYLD_SANITIZE") == "asan" else 0x200000000
+# Host mappings near 0x202000000 can occupy the second image's old slot at startup.
+# Leave headroom in both instrumented and ordinary builds. The runtime still checks each address.
+GUEST_BASE = 0x240000000
 IMAGE_ALIGN = 0x1000000
 MH_MAGIC_64, CPU_ARM64, MH_DYLIB, MH_BUNDLE, MH_WEAK_DEFINES = 0xFEEDFACF, 0x0100000C, 6, 8, 0x8000
 CPU_X86_64, FAT_MAGIC, FAT_MAGIC_64 = 0x01000007, 0xCAFEBABE, 0xCAFEBABF
