@@ -1,0 +1,21 @@
+name: Cache Swift signatures
+description: Reuse the database only for the same source corpus, generator, SDK and Swift compiler.
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint Swift signatures
+      id: signatures
+      shell: bash
+      run: |
+        PYTHONPATH=sbt sbtenv/bin/python - <<'PY' >> "$GITHUB_OUTPUT"
+        import subprocess
+        import gswift
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        print("id=" + gswift.corpus_id(gswift.CORPUS, sdk))
+        PY
+
+    - name: Cache Swift corpus signatures
+      uses: actions/cache@v4
+      with:
+        path: sbt/swift_sigs.json
+        key: swift-corpus-v1-${{ runner.arch }}-${{ steps.signatures.outputs.id }}
