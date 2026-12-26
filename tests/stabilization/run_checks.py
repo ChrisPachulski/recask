@@ -199,6 +199,14 @@ def cache_dependencies(tmp: Path) -> None:
 
 def checks(tmp: Path) -> None:
     """Run regressions in an isolated directory."""
+    for index in range(32):
+        encoded = struct.pack("<I", 0xd51b4400 | index)
+        with patch.object(gdyld, "code_sections", return_value=[(4096, 8, 4)]):
+            assert gdyld.dynamic_rounding([{"data": bytes(8) + encoded}], set())
+            assert not gdyld.dynamic_rounding([{"data": bytes(7) + encoded + b"X"}], set())
+            assert not gdyld.dynamic_rounding([{"data": encoded + bytes(8)}], set())
+    assert gdyld.dynamic_rounding([], {"_fesetround"})
+    assert not gdyld.dynamic_rounding([], {"_strlen"})
     objects = [tmp / n for n in ("image0_0.cc.o", "image1_t.c.o", "image0_1.cc.o", "image1_0_eh.cpp.o", "host.cpp.o")]
     for obj in objects: obj.write_bytes(b"a")
     parts = native_link.groups(list(map(str, objects)), limit=2)

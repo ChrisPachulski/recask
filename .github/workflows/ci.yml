@@ -13,6 +13,10 @@ on:
         description: "Run the 14-bed --asan host-runtime suite"
         type: boolean
         default: true
+      release_checks:
+        description: "Check the desktop workflow and SQLite against native Intel output"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -75,6 +79,18 @@ jobs:
       - name: Fast checks
         if: matrix.group != 'ubsan' && matrix.group != 'tsan'
         run: sbtenv/bin/python tools/run_beds.py --fast=${{ matrix.group }} --jobs=4
+
+      - name: Verify desktop, signing and translated output
+        if: matrix.group == 'runtime' && github.event_name == 'workflow_dispatch' && inputs.release_checks
+        run: |
+          ./Recask.command --build-only
+          tests/desktop/run_desktop.sh
+
+      - name: Verify split linking with SQLite
+        if: matrix.group == 'runtime' && github.event_name == 'workflow_dispatch' && inputs.release_checks
+        env:
+          GDYLD_LINK_MODE: split
+        run: examples/sqlite/run.sh "$RUNNER_TEMP/recask-sqlite"
 
       - name: UBSan on lifted microtests and fuzzer
         if: matrix.group == 'ubsan'

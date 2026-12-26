@@ -106,6 +106,10 @@ def scan_block(task: tuple[int, int, bytes]) -> tuple[dict, list]:
     counts: Counter[str] = Counter()
     sites = []
     for i, (word,) in enumerate(struct.iter_unpack("4s", data)):
+        # B/BL, CBZ/CBNZ and TBZ/TBNZ. Their displacement bits churn the form cache.
+        if (word[3] & 0x7c) in (0x14, 0x34):
+            counts["control_flow"] += 1
+            continue
         status, name, reason = classify(word)
         counts[status] += 1
         if status in ("unsupported", "undecoded", "trap"):

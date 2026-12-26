@@ -82,6 +82,7 @@ HALF_F32 = {"fmax", "fmin", "fmaxnm", "fminnm", "frinta", "frintm", "frintp", "f
             "fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt", "facgt", "facge", "fcvtzs", "fcvtzu",
             "fcvtas", "fcvtau", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtns", "fcvtnu"}
 HALF_EXACT = {"fadd": "s_fadd16({a},{b})", "fsub": "s_fsub16({a},{b})", "fmul": "s_fmul16({a},{b})",
+              "frecps": "n_refine16({a},{b},0)", "frsqrts": "n_refine16({a},{b},1)",
               "fdiv": "s_fdiv16({a},{b})", "fabd": "(s_fsub16({a},{b})&0x7fffu)",
               "fmla": "s_fma16({d},{a},{b})", "fmls": "s_fma16({d},(uint16_t)({a}^0x8000u),{b})",
               "fsqrt": "s_sqrt16({a})", "scvtf": "s_i2h({a},16,0,{N})", "ucvtf": "s_i2h({a},16,1,{N})"}   # exact binary16 via double / integer
@@ -189,6 +190,13 @@ static inline float n_h2f(uint64_t h){uint32_t s=(uint32_t)(h&0x8000)<<16, e=(h>
   if(e==0x1f) return n_flt32(s|0x7f800000u|(m<<13)); if(e) return n_flt32(s|((e+112)<<23)|(m<<13));
   float f=ldexpf((float)m,-24); return s?-f:f;}
 #define n_f2h n_f32to16
+static inline uint16_t n_refine16(uint16_t a,uint16_t b,int sqrt_step){
+  uint16_t x=a&0x7fffu, y=b&0x7fffu, nan;
+  if((x==0x7c00u && !y) || (y==0x7c00u && !x)) return sqrt_step?0x3e00u:0x4000u;
+  if(s_nan2_16(a^0x8000u,b,&nan)) return nan;
+  double r=fma(-s_tf16(a),s_tf16(b),sqrt_step?3.0:2.0);
+  return s_d2h(sqrt_step?r*0.5:r);
+}
 static inline uint64_t n_rsqrt_est(uint64_t a){a=a<256?a*2+1:((a>>1)<<1)*2+2; uint64_t t=(uint64_t)sqrt(268435456.0/a);
   while(a*t*t<268435456ULL)t++; while(t>513&&a*(t-1)*(t-1)>=268435456ULL)t--; return (t<513?513:t)/2;}
 static inline uint64_t n_frecpe(uint64_t x,int N){int F=N==16?10:N==32?23:52, E=N-1-F; uint64_t M52=(1ULL<<52)-1;
@@ -562,9 +570,10 @@ def lift_reduce(ins: object, m: str, ops: list) -> str:
     if d[0] == "v": return lift_pairwise(ins, m, ops)
     e, n, ed = a[2], a[3], d[2]
     if m in FREDUCE:                                                   # ARM Reduce(): op(reduce(low half), reduce(high half))
-        if e not in (32, 64): raise NotImplementedError("neon:%s.%d" % (m, e))
-        xs = ["_a.f%d[%d]" % (e, k) for k in range(n)]
-        while len(xs) > 1: xs = ["n_%s%d(%s,%s)" % (FREDUCE[m], e, xs[k], xs[k + 1]) for k in range(0, len(xs), 2)]
+        if e not in (16, 32, 64): raise NotImplementedError("neon:%s.%d" % (m, e))
+        xs = [f"n_h2f(_a.u16[{k}])" if e == 16 else f"_a.f{e}[{k}]" for k in range(n)]
+        while len(xs) > 1: xs = ["n_%s%d(%s,%s)" % (FREDUCE[m], max(32, e), xs[k], xs[k + 1]) for k in range(0, len(xs), 2)]
+        if e == 16: return finish([("a", a[1])], "{0}", [f"_r.u16[0]=n_f2h({xs[0]});"], ed, d[1])
         return finish([("a", a[1])], "{0}", ["_r.f%d[0]=%s;" % (e, xs[0])], ed, d[1])
     if m == "faddp":
         if e == 16: return "{ V128 _a=c->V[%d], _r={0}; _r.u16[0]=s_fadd16(_a.u16[0],_a.u16[1]); c->V[%d]=_r; }" % (a[1], d[1])

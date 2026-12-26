@@ -6,7 +6,7 @@ Prints one line per run and a summary. Run bare: sbtenv/bin/python tests/abi/run
 # imports and constants
 ###############
 from __future__ import annotations
-import os, subprocess, sys
+import json, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LANE = os.path.dirname(os.path.dirname(HERE))
@@ -22,12 +22,12 @@ GUARD = {"GDYLD_HEAP_GUARD": "1-3072", "GDYLD_CRASH_TRACE": "1"}
 ###############
 # functions
 ###############
-def build(arch: str) -> tuple[str, str]:
+def build(arch: str, name: str = "abi_main") -> tuple[str, str]:
     """(executable, clang errors) for one arch in BUILD/<arch>."""
     d = os.path.join(BUILD, arch)
     os.makedirs(d, exist_ok=True)
-    exe = os.path.join(d, "abi_main")
-    r = subprocess.run(["clang", "-isysroot", SDK, "-mmacosx-version-min=13", "-O1", "-w", "-arch", arch, os.path.join(HERE, "abi_main.c"),
+    exe = os.path.join(d, name)
+    r = subprocess.run(["clang", "-isysroot", SDK, "-mmacosx-version-min=13", "-O1", "-w", "-arch", arch, os.path.join(HERE, name + ".c"),
                         "-framework", "Security", "-framework", "CoreFoundation", "-o", exe], capture_output=True, text=True, timeout=300)
     return exe, r.stderr[-1500:] if r.returncode else ""
 
@@ -55,12 +55,30 @@ print("translate: error %r" % RES["error"][-500:])
 WANT = run_exe([NATIVE], {})
 print("native: exit %d, %s" % (WANT[0], WANT[1].splitlines()[0] if WANT[1] else "(no output)"))
 ROWS = [match_line("plain", WANT, run_exe([RES["exe"]], {})), match_line("guarded 1-3072", WANT, run_exe([RES["exe"]], GUARD))]
+FX, EX = build("x86_64", "fenv")
+FA, EA = build("arm64", "fenv")
+if EX or EA: raise SystemExit(EX + EA)
+FLOAT = gdyld.translate(FA, os.path.join(BUILD, "gdyld_fenv"), SDK)
+if FLOAT["error"] or FLOAT["unsupported"]: raise SystemExit(FLOAT["error"] or str(FLOAT["unsupported"]))
+ORACLE = run_exe([FX], {})
+if ORACLE[0] or "four rounding modes" not in ORACLE[1]: raise SystemExit(f"fenv oracle failed: {ORACLE}")
+ROWS.append(match_line("fenv", ORACLE, run_exe([FLOAT["exe"]], {})))
+REJECT = run_exe([FLOAT["exe"], "invalid"], {})
+ROWS.append(("PASS" if REJECT[0] == 70 and "unsupported arm64 FPCR bits" in REJECT[2] else "FAIL") + " unsupported FPCR control")
 gdyld.ABI_ROUTE = {}                                           # negative control: the guarded run must stop at the overflow
 OFF = gdyld.translate(GUEST, os.path.join(BUILD, "gdyld_noroute"), SDK)
 GOT = run_exe([OFF["exe"]], GUARD)
 CAUGHT = GOT[0] == 71 and "inaccessible page after the data page" in GOT[2]
 ROWS.append("%s negative control (routes off, guarded): exit %d%s" % ("PASS" if CAUGHT else "FAIL", GOT[0],
             " | " + next((l for l in GOT[2].splitlines() if "GDYLD_HEAP_GUARD: the fault" in l), "")[:200]))
+CLASSES = os.path.join(BUILD, "classes.json")
+with open(CLASSES, "w") as output: json.dump(RES["classes"], output)
+for _folder, _expected in (("gdyld", "ROUTED"), ("gdyld_noroute", "OPEN")):
+    _audit = subprocess.check_output([sys.executable, os.path.join(LANE, "tools", "abi_audit.py"),
+                                      os.path.join(BUILD, _folder), CLASSES], text=True)
+    _names = {line.split()[1] for line in _audit.splitlines() if line.startswith(_expected + " ")}
+    _targets = {"SSLGetEnabledCiphers", "SSLGetSupportedCiphers", "SSLSetEnabledCiphers", "SSLGetNegotiatedCipher"}
+    ROWS.append(("PASS" if _targets <= _names else "FAIL") + " audit " + _expected + " " + str(sorted(_names)))
 for _r in ROWS: print(_r)
 print("summary: %d/%d PASS" % (sum(r.startswith("PASS") for r in ROWS), len(ROWS)))
 gate.finish([(r.split(None, 1)[1].split(" exit ")[0], r) for r in ROWS])

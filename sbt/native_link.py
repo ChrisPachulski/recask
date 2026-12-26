@@ -10,7 +10,7 @@ from pathlib import Path
 
 IMAGE_OBJECT = re.compile(r"image(\d+)_(?:\d+\.c[c]?|\d+_eh\.cpp|t\.c)\.o")
 LIMIT = 1280 * 1024**2
-RUNTIME = ("dispatch", "unsupported", "gd_die", "gd_icall_slow", "gd_imp_slow", "gd_nopair",
+RUNTIME = ("dispatch", "unsupported", "gd_die", "gd_icall_slow", "gd_imp_slow", "gd_nopair", "gd_fpcr_read", "gd_fpcr_write",
            "gd_eh_run", "gd_eh_run_at", "gd_msgsend", "gd_jumpto", "s_xa", "s_xv", "gbridge", "gbridge_leaf")
 
 def groups(objects: list[str], limit: int = LIMIT) -> list[dict[int, list[str]]]:

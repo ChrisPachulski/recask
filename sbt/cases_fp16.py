@@ -6,6 +6,7 @@ fdiv/fmla/fmls/faddp/fcm*/scvtf/fcvtzs) on subnormals, ties-to-even, overflow, +
 # imports and constants
 ###############
 from __future__ import annotations
+import random
 
 ###############
 # helpers
@@ -86,4 +87,21 @@ CASES: list[dict] = [
     fp16_case("neon scvtf+fcvtzs 4h", "scvtf v0.4h, v1.4h\nucvtf v2.4h, v1.4h\nfcvtzs v3.4h, v0.4h\nfcvtzu v4.4h, v2.4h",
               vregs={1: h4(0x0000, 0x0007, 0xfff3, 0x7fff)}),
 ]
+
+###############
+# reductions and fused refinement steps
+###############
+RNG = random.Random(0x16f00d)
+VECTORS = [
+    [0, 0x8000, 0x7c00, 0xfc00, 0x7c01, 0xfe12, 0x03ff, 0x8001],
+    [0x7c00, 0xfc00, 0, 0x8000, 0x7e02, 0xfc21, 1, 0x0400],
+    [0x7bff, 0xfbff, 0x3c00, 0x4000, 0x4200, 0x3555, 0x3c01, 0xbfff],
+    [0x7e11, 0xfe22, 0x7c33, 0xfc44, 0x8000, 0, 0xbc00, 0x3c00],
+] + [[RNG.randrange(65536) for _ in range(8)] for _ in range(32)]
+for i, values in enumerate(VECTORS):
+    pair = {1: h8(values), 2: h8(VECTORS[i ^ 1])}
+    for op in ("fmaxv", "fminv", "fmaxnmv", "fminnmv"):
+        CASES.append(fp16_case(f"{op} h {i}", f"{op} h1, v1.4h\n{op} h2, v2.8h", vregs=pair))
+    for op in ("frecps", "frsqrts"):
+        CASES.append(fp16_case(f"{op} h {i}", f"{op} h0, h1, h2\n{op} v3.4h, v1.4h, v2.4h\n{op} v2.8h, v1.8h, v2.8h", vregs=pair))
 print("cases_fp16: %d cases" % len(CASES))

@@ -25,6 +25,7 @@ Each flat image is written to `image<k>.bin`, where image 0 is the executable.
 ## 3. Bridge the host imports
 
 Every host symbol the images import gets one slot and one entry in the generated `bridge.hpp`.
+Darwin adapters in `sbt/gdarwin.hpp` and `sbt/gfenv.hpp` handle interfaces whose native declarations have different layouts or constants. For example, the guest FP environment holds two 64-bit fields. Recask converts them to and from x87 and SSE control and status fields. The ABI audit reads the emitted bridge table to distinguish active conversion paths from unresolved differences.
 `gdyld` collects the C names declared by a fixed set of base SDK headers and by the umbrella headers of the program's host frameworks.
 For each declared function, `sbt/gbridge.hpp` derives an Apple arm64 to x86-64 SysV bridge from its header prototype when `host.cpp` is compiled.
 Calls with special rules have hand-written bridges, among them the `printf` and `scanf` families, `open`, `fcntl`, `ioctl`, `pthread_create`, `sigaction`, `dlopen` and `dlsym`, `setjmp` and `longjmp`, and `objc_msgSend`.

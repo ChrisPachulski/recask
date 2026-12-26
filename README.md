@@ -33,6 +33,10 @@ In the code and these docs, the translated program is the guest and the Intel Ma
 
 ## Install
 
+On Intel macOS 13 or newer, **double-click `Recask.command`** in a trusted checkout to prepare and open the desktop app. The launcher checks CPU features and the SDK, uses [uv](https://docs.astral.sh/uv/) to create a missing project environment, installs the pinned Python packages there, and builds any missing guest runtime with CMake. First setup needs network access. If you already have a working `sbtenv`, uv is optional.
+
+Run `./Recask.command --check` for a prerequisite check without installation, or `./Recask.command --build-only` to set up and build without opening a window. The manual setup below remains available.
+
 You need:
 
 - **An Intel Mac** from Intel's Haswell generation (2013) or newer: the lifted code is compiled with AVX2, FMA, BMI1, BMI2, F16C, AES, PCLMULQDQ, POPCNT and LZCNT.
@@ -65,10 +69,9 @@ Use trusted executables and libraries. Recask runs guest code with your accountâ
 
 ### Desktop
 
-On an Intel Mac with macOS 13 or later, complete the setup above and run
+After setup, reopen the app without rebuilding it
 
 ```sh
-tools/build_desktop.sh
 open sbt/build/Recask.app
 ```
 

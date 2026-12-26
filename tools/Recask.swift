@@ -30,11 +30,25 @@ func summary(_ data: Data) -> String? {
     @Published var status = "Choose a trusted Apple silicon application."
     @Published var detail = ""
     @Published var progress = ""
+    @Published var fraction: Double?
     @Published var busy = false
     @Published var report: URL?
     @Published var allowUI = false
     private var timer: Timer?
     private var process: Process?
+
+    func updateProgress(_ text: String) {
+        progress = text.replacingOccurrences(of: "[recask] ", with: "")
+        fraction = nil
+        for token in progress.split(separator: " ") {
+            let pair = token.split(separator: "/")
+            if pair.count == 2, let finished = Double(pair[0]), let count = Double(pair[1]),
+               count > 0, (0...count).contains(finished) {
+                fraction = finished / count
+                break
+            }
+        }
+    }
 
     func choose() {
         let panel = NSOpenPanel()
@@ -49,6 +63,7 @@ func summary(_ data: Data) -> String? {
         status = "Ready to check"
         detail = ""
         progress = ""
+        fraction = nil
         artifact = nil
         report = nil
     }
@@ -64,12 +79,18 @@ func summary(_ data: Data) -> String? {
             picker.prompt = "Choose output folder"
             guard picker.runModal() == .OK, let folder = picker.url else { return }
             destination = folder.appendingPathComponent(source.deletingPathExtension().lastPathComponent + " Intel.app")
-            if FileManager.default.fileExists(atPath: destination!.path) {
-                status = "Intel copy already exists. Choose a different folder."
-                return
-            }
         }
-        let workspace = jobs.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        run(source: source, destination: destination)
+    }
+
+    func run(source: URL, destination: URL?, in directory: URL = jobs) {
+        guard !busy else { return }
+        if let target = destination, FileManager.default.fileExists(atPath: target.path) {
+            status = "Intel copy already exists. Choose a different folder."
+            return
+        }
+        let build = destination != nil
+        let workspace = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let output = workspace.appendingPathComponent("output.log")
         let log = workspace.appendingPathComponent("progress.log")
         let report = workspace.appendingPathComponent("report.json")
@@ -103,6 +124,7 @@ func summary(_ data: Data) -> String? {
                     self.process = nil
                     self.busy = false
                     self.progress = ""
+                    self.fraction = nil
                     if FileManager.default.fileExists(atPath: report.path) { self.report = report }
                     let data = (try? Data(contentsOf: output)) ?? Data()
                     let diagnostics = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
@@ -113,12 +135,19 @@ func summary(_ data: Data) -> String? {
                         self.status = code == 0 ? "Screen complete" : (build ? "Build stopped" : "Review findings")
                     }
                     self.detail = summary(data) ?? (String(decoding: data, as: UTF8.self) + "\n" + diagnostics)
+                    if code != 0 && self.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.detail = "Recask stopped with status \(code). Open the job folder to inspect its logs."
+                    }
                 }
             }
             try process.run()
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 let line = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n").last
-                DispatchQueue.main.async { if self?.busy == true { self?.progress = line.map(String.init) ?? "Preparing…" } }
+                DispatchQueue.main.async {
+                    if self?.process === process && self?.busy == true {
+                        self?.updateProgress(line.map(String.init) ?? "Preparing…")
+                    }
+                }
             }
         } catch {
             busy = false
@@ -164,6 +193,9 @@ struct Workspace: View {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 }
             }
+            if let fraction = session.fraction {
+                ProgressView(value: fraction).accessibilityLabel("Current stage")
+            }
             if !session.progress.isEmpty { Text(session.progress).font(.callout).foregroundStyle(.secondary) }
             ScrollView {
                 Text(session.detail).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
@@ -175,6 +207,32 @@ struct Workspace: View {
 
 @main struct RecaskApp: App {
     init() {
+        if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-workflow" {
+            let dir = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+            let source = dir.appendingPathComponent("Fixture.app")
+            let target = dir.appendingPathComponent("Fixture Intel.app")
+            let session = Session()
+            session.updateProgress("[recask] Translating batches 2/8 · 1.2s elapsed")
+            guard session.fraction == 0.25 else { exit(1) }
+            func waitForJob() {
+                let deadline = Date().addingTimeInterval(300)
+                while session.busy && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+                print(session.status, session.detail)
+                if session.busy { exit(1) }
+            }
+            session.run(source: dir.appendingPathComponent("Missing.app"), destination: nil, in: dir)
+            waitForJob()
+            guard session.status == "Review findings", !session.detail.isEmpty else { exit(1) }
+            session.run(source: source, destination: nil, in: dir)
+            waitForJob()
+            guard session.report != nil, session.detail.contains("Host bridge compiled") else { exit(1) }
+            session.run(source: source, destination: target, in: dir)
+            waitForJob()
+            guard session.artifact == target, FileManager.default.fileExists(atPath: target.path) else { exit(1) }
+            session.run(source: source, destination: target, in: dir)
+            guard !session.busy && session.status.contains("already exists") else { exit(1) }
+            exit(0)
+        }
         if CommandLine.arguments.contains("--self-test") {
             guard FileManager.default.isExecutableFile(atPath: python.path),
                   FileManager.default.fileExists(atPath: root.appendingPathComponent("tools/compat.py").path),

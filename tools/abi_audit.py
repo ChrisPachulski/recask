@@ -13,7 +13,7 @@ from typing import Any
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "sbt"))
 import clang.cindex as ci  # noqa: E402
-import gdyld  # noqa: E402  (ABI_ROUTE, HEAP_ROUTE)
+import gdyld  # noqa: E402
 
 BUILD, CLASSES = sys.argv[1], sys.argv[2]
 SDK = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True).stdout.strip()
@@ -70,7 +70,12 @@ def prototypes(headers: list[str], target: str, names: set[str]) -> dict[str, tu
             out[c.spelling] = (shape(c.type.get_result()), tuple(shape(a) for a in c.type.argument_types()))
     return out
 
-def differences(a: dict, x: dict, double_routes: set[str]) -> list[str]:
+def emitted_routes(build: str) -> set[str]:
+    """Only credit adapters actually emitted into this specific build."""
+    with open(os.path.join(build, "bridge.hpp")) as source:
+        return set(re.findall(r'^\s*GD_(?:ERP?|LP?)\([^\n]*?,\s*"(_\w+)"\),?$', source.read(), re.M))
+
+def differences(a: dict, x: dict, routes: set[str]) -> list[str]:
     """One line per function whose arm64 and x86_64 views differ: the first differing position and both views."""
     rows = []
     for n in sorted(set(a) & set(x)):
@@ -78,7 +83,7 @@ def differences(a: dict, x: dict, double_routes: set[str]) -> list[str]:
         pa, px = (a[n][0],) + a[n][1], (x[n][0],) + x[n][1]
         i = next(i for i in range(max(len(pa), len(px))) if i >= len(pa) or i >= len(px) or pa[i] != px[i])
         where = "result" if i == 0 else "param %d" % (i - 1)
-        routed = "_" + n in gdyld.ABI_ROUTE or "_" + n in gdyld.HEAP_ROUTE or "_" + n in double_routes
+        routed = "_" + n in routes
         rows.append("%-8s %-40s %-9s arm64 %s | x86_64 %s" % ("ROUTED" if routed else "OPEN", n, where,
                                                              str(pa[i] if i < len(pa) else None)[:150], str(px[i] if i < len(px) else None)[:150]))
     return rows
@@ -89,9 +94,7 @@ def differences(a: dict, x: dict, double_routes: set[str]) -> list[str]:
 HEADERS = host_headers(BUILD)
 NAMES = imported(CLASSES)
 VIEWS = {a: prototypes(HEADERS, t, NAMES) for a, t in TARGETS.items()}
-with open(CLASSES) as _file:
-    DOUBLE_ROUTES = set(json.load(_file).get("long-double-as-double", []))
-ROWS = differences(VIEWS["arm64"], VIEWS["x86_64"], DOUBLE_ROUTES)
+ROWS = differences(VIEWS["arm64"], VIEWS["x86_64"], emitted_routes(BUILD))
 for _r in ROWS: print(_r)
 print("summary: %d headers, %d audited imports, %d declared for both targets, %d differ (%d open)" % (
     len(HEADERS), len(NAMES), len(set(VIEWS["arm64"]) & set(VIEWS["x86_64"])), len(ROWS), sum(r.startswith("OPEN") for r in ROWS)))

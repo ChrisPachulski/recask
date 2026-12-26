@@ -144,6 +144,11 @@ SPECIAL = {"_printf": "sp_printf", "_fprintf": "sp_fprintf", "_vprintf": "sp_vpr
            "_objc_disposeClassPair": "sp_objc_disposeClassPair",                              # moves the send cache epoch
            "___objc_personality_v0": "sp_objc_personality", "_objc_begin_catch": "sp_objc_begin_catch",   # guest @catch: the
            "_objc_end_catch": "sp_objc_end_catch", "_objc_exception_rethrow": "sp_objc_exception_rethrow"}   # guest libc++abi
+FENV_ROUTE = {"_" + n: "gd_" + n for n in ("fegetenv", "fesetenv", "feholdexcept", "feupdateenv", "fegetround", "fesetround",
+                                             "fegetexceptflag", "fesetexceptflag", "feclearexcept", "feraiseexcept", "fetestexcept")}
+DARWIN_ROUTE = {**FENV_ROUTE, "_thread_policy_get": "gd_thread_policy_get",
+                "_nexttoward": "gd_nexttoward", "_nexttowardf": "gd_nexttowardf",
+                "_NSSearchPathForDirectoriesInDomains": "GDSearchPaths<&::NSSearchPathForDirectoriesInDomains>::call"}
 HEAP_ROUTE = {"_malloc": "gd_heap_malloc", "_calloc": "gd_heap_calloc", "_aligned_alloc": "gd_heap_aligned_alloc",
               "_malloc_zone_malloc": "gd_heap_zone_malloc", "_malloc_zone_free": "gd_heap_zone_free",
               "_malloc_zone_realloc": "gd_heap_zone_realloc"}   # gbridge GDYLD_HEAP_GUARD; the system calls when it is unset
@@ -641,7 +646,8 @@ def undecoded(img: dict, units: list) -> list[tuple[str, bool]]:
     found = []
     for path in units:
         if path.endswith((".c", ".cc")) and os.path.exists(path):
-            with open(path) as f: found += UNDECODED_FN.findall(f.read())
+            with open(path) as f: text = f.read()
+            if R.UNDECODED_MARK in text: found += UNDECODED_FN.findall(text)
     names = {v: n for n, v in section_symbols(img).items()} if found else {}
     return [(names.get(int(a, 16), fn), bool(o)) for o, fn, a in found]
 
@@ -860,6 +866,19 @@ def flag_plan(rows: list, taken: list, extra: frozenset = frozenset(), mode: str
             work += flag_needs(f, fc["ret"], owner, extra, mode, host) + [("T", owner.get(t, t)) for t in fc["tails"]]
     return False, r_set, t_set, ""
 
+def dynamic_rounding(images: list[dict], names: set[str]) -> bool:
+    """A mode set in one image can affect arithmetic anywhere in the guest graph."""
+    if names.intersection(FENV_ROUTE): return True
+    for img in images:
+        data = img["data"]
+        for _, size, off in code_sections(img):
+            # MSR FPCR, Xt = 0xd51b4400 | Rt. Search the fixed bytes before checking alignment.
+            at = data.find(b"\x44\x1b\xd5", off + 1, off + size)
+            while at != -1:
+                if (at - off) % 4 == 1 and data[at-1] < 32: return True
+                at = data.find(b"\x44\x1b\xd5", at + 1, off + size)
+    return False
+
 def leaf_flags(src: str, leaf: dict[int, tuple[int, str]]) -> list[str]:
     """Pass only this chunk's inline import slots to clang and the object cache."""
     if not leaf: return []
@@ -1008,6 +1027,10 @@ def bridge_entry(key: tuple, declared: set, k: int, lib_path: str, weak: bool, v
         return ("GD_S(gd_uia_%d, %s)" % (k, lit), "prototype+ui-check",
                 "static void gd_uia_%d(CPU* c, int k) { go::ui_check(c->X[0], ENT[k].name); Gen<&::%s>::call(c, k); }" % (k, base0))
     if name in SPECIAL: return "GD_S(%s, %s)" % (SPECIAL[name], lit), "special", ""
+    if not lib and name == "__FE_DFL_ENV": return "GD_E(gd_default_env, %s)" % lit, "arm-fenv", ""
+    if not lib and name == "__FE_DFL_DISABLE_DENORMS_ENV": return "GD_E(gd_flush_env, %s)" % lit, "arm-fenv", ""
+    if not lib and name in DARWIN_ROUTE and base0 in declared:
+        return "GD_ER(%s, %s, %s)" % (DARWIN_ROUTE[name], base0, lit), "prototype", ""
     if name in HEAP_ROUTE and not lib: return "GD_ER(%s, %s, %s)" % (HEAP_ROUTE[name], base0, lit), "prototype", ""
     if name in ABI_ROUTE and not lib and base0 in declared:
         return "GD_ERP(&gd_abi_%d::fn, %s, %s)" % (k, base0, lit), "prototype", "using gd_abi_%d = %s;" % (k, ABI_ROUTE[name])
@@ -1052,7 +1075,14 @@ def dl_named(images: list, fns: set) -> list[str]:
 
 def dltyped_hpp(names: list[str]) -> str:
     """GD_DLTYPED rows, sorted by name: each function's typed caller for a dlsym result (gbridge host_sym)."""
-    rows = ["  {%s, &gd::Inv<decltype(&::%s)>::call_rt}" % (json.dumps(n), n) for n in names] + ["  {nullptr, nullptr}"]
+    rows = []
+    for n in names:
+        route = DARWIN_ROUTE.get("_" + n)
+        if route:
+            call = f"[](CPU*c,void*p){{if(p!=(void*)&::{n}) gd_die(\"unexpected ABI symbol\",(uintptr_t)p); Gen<&::{route}>::call(c,0);}}"
+        else: call = f"&gd::Inv<decltype(&::{n})>::call_rt"
+        rows.append(f"  {{{json.dumps(n)}, {call}}}")
+    rows.append("  {nullptr, nullptr}")
     return "extern const DlTyped GD_DLTYPED[] = {\n%s\n};\nextern const int GD_NDLTYPED = %d;\n" % (",\n".join(rows), len(names))
 
 def bridge_hpp(keys: list, declared: set, lib_paths: dict, weak: set, v8idx: dict | None = None,
@@ -1126,7 +1156,7 @@ def host_cpp(headers: list, v8: bool = False, ui_guard: bool = True, ext_headers
                      + ([] if ui_guard else ["#define GD_NO_UI_GUARD 1"])
                      + (["#include <%s>" % h for h in V8_HEADERS] if v8 else [])
                      + include_lines(headers)
-                     + [EXTRA_DECLS, cpu_typedefs(), '#include "gbridge.hpp"']
+                     + [EXTRA_DECLS, cpu_typedefs(), '#include "gbridge.hpp"', '#include "gdarwin.hpp"']
                      + (['#include "v8_bridges.inc"', '#include "v8_marshal.inc"'] if v8 else [])
                      + ['#include "%s"' % h for h in ext_headers or []]
                      + ['#include "bridge.hpp"', '#include "layout.hpp"', ""])
@@ -1364,6 +1394,8 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     direct = [{a - img["load"] + img["vm_base"]: (IMPORT_BASE + slot[n] * IMP_SLOT, n[1]) for a, n, ad, _w in host_binds
                if img["load"] <= a < img["load"] + img["vm_size"] and not ad and slot[n] in leaf and n[1] in LEAF_DIRECT} for img in images]
     everywhere, unit_flags = any(p[0] for _u, p, _a in plans), {}
+    rounding = dynamic_rounding(images, imported | {"_" + n for n in dlt})
+    if rounding: report.append("floating-point environment: dynamic rounding across all guest images")
     msg_slots = {MSG_SENDS[n[1]]: IMPORT_BASE + j * IMP_SLOT for j, n in enumerate(names) if n[1] in MSG_SENDS}   # the slots gbridge binds them to
     unwinder = any(n in img["exports"] for img in images for n in GUEST_UNWINDER)   # it reads saved registers off the guest stack
     for k, (us, (_e, readers, returners, _why), (abi, rets, xd, xg, keep, ocs)) in enumerate(plans):
@@ -1372,7 +1404,7 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
                             cse=abi and not unwinder, keep=keep, norc=not any(li["entries"] for li in lifts), ocs=ocs)
         open(hdr, "w").write(text)
         shared = ["-include", hdr, "-DGDF_H=%s" % hashlib.sha256(text.encode()).hexdigest()[:16]]
-        unit_flags.update({u: leaf_flags(u, direct[k]) + shared for u in us if u.endswith((".c", ".cc"))})
+        unit_flags.update({u: leaf_flags(u, direct[k]) + ["-frounding-math"] * rounding + shared for u in us if u.endswith((".c", ".cc"))})
     report.append("NZCV stores at calls and returns: %s" % ("everywhere" if everywhere else "only into flag-reading callees and out of flag-returning ones"))
     units.append(os.path.join(out_dir, "gd_disp.c"))
     open(units[-1], "w").write(dispatch_text(images, len(names), leaf))

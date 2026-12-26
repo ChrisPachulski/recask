@@ -5,7 +5,7 @@ Run with sbtenv/bin/python tests/stabilization/run_incremental.py.
 # setup
 ###############
 from __future__ import annotations
-import json, os, subprocess, sys, tempfile
+import json, os, random, struct, subprocess, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,6 +38,12 @@ def generate(images: list, out: Path, jobs: int = 1) -> tuple[dict, dict, dict]:
     return {f.name: f.read_bytes() for f in out.iterdir()}, facts, stats
 
 def check(tmp: Path) -> None:
+    rng = random.Random(173)
+    for high in range(256):
+        for low in (0, 0xffffff, rng.randrange(1 << 24)):
+            word = struct.pack("<I", (high << 24) | low)
+            expected = compatibility.probe(compatibility.decoder(), word, 4096)[0]
+            assert compatibility.scan_block((0, 4096, word))[0] == {expected: 1}, word
     exe = tmp / "probe"
     subprocess.run(["clang", "-arch", "arm64", "-x", "assembler", "-", "-o", exe], input=SOURCE, text=True, check=True)
     images = gdyld.load_images(str(exe))

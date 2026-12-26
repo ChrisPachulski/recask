@@ -42,6 +42,8 @@ MNEMONICS: set = ({"brk", "ccmp", "ccmn", "ngc", "ngcs", "smnegl", "umnegl", "fm
                   | {"casp" + o for o in ORDERS} | {b + s for b in ("ldar", "ldapr", "stlr", "ldapur", "stlur") for s in SIZES} | EXCL)
 SIGN = {16: "0x8000u", 32: "0x80000000u", 64: "0x8000000000000000ULL"}
 C_HELPERS = r"""
+uint64_t gd_fpcr_read(void);
+void gd_fpcr_write(uint64_t);
 #ifdef GD_CHUNK
 extern __thread uint64_t s_xa;
 extern __thread unsigned __int128 s_xv;
@@ -289,6 +291,8 @@ def lift_sysreg(ins: Any, m: str, ops: list) -> str:
     """mrs/msr nzcv, mrs rndr/rndrrs (RDRAND; NZCV 0100 on failure), mrs cntpct_el0/cntvct_el0 (24 MHz ticks)."""
     regs, name = [ireg(ins, o) for o in ops if o.type == ARM64_OP_REG], ins.op_str.replace(" ", "").split(",")[1 if m == "mrs" else 0]
     k, i, _ = regs[0]
+    if name == "fpcr" and m == "mrs": return wr(k, i, 64, "gd_fpcr_read()")
+    if name == "fpcr" and m == "msr": return "gd_fpcr_write(%s);" % rd(k, i, 64)
     if name == "nzcv" and m == "mrs": return wr(k, i, 64, "((uint64_t)c->NF<<31)|((uint64_t)c->ZF<<30)|((uint64_t)c->CF<<29)|((uint64_t)c->VF<<28)")
     if name == "nzcv": return "{ uint64_t _v=%s; c->NF=(_v>>31)&1; c->ZF=(_v>>30)&1; c->CF=(_v>>29)&1; c->VF=(_v>>28)&1; }" % rd(k, i, 64)
     if name in ("rndr", "rndrrs") and m == "mrs":
