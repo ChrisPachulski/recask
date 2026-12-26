@@ -237,6 +237,8 @@ EDGE = {0: GARB, 1: w4(0xffffffff, 0x80000000, 0x7fffffff, 0x80ff017f),
 HALVING = [case(f"{op} {v} overlap", f"{op} v1.{v}, v1.{v}, v2.{v}", EDGE)
            for op in ("urhadd", "srhadd", "uhsub", "shsub", "uaba", "saba")
            for v in ("8b", "16b", "4h", "8h", "2s", "4s")]
+HALVING += [case(f"{op} {v} dest v{dst}", f"{op} v{dst}.{v}, v1.{v}, v2.{v}", EDGE)
+            for op in ("uaba", "saba") for dst in (0, 2) for v in ("8b", "16b", "4h", "8h", "2s", "4s")]
 WIDTHS = [("8b", "16b", "8h", 8), ("4h", "8h", "4s", 16), ("2s", "4s", "2d", 32)]
 ABS_LONG = [case(f"{op}{suffix} {v}", f"{op}{suffix} v2.{wide}, v1.{v}, v2.{v}", EDGE)
             for op in ("uabdl", "sabdl", "uabal", "sabal") for low, high, wide, bits in WIDTHS
