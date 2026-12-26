@@ -254,3 +254,68 @@ SAT_LIMITS = [case(f"{op} carry", f"{op} v0.2s, v1.2d, #32", {0: GARB, 1: (0xfff
               for op in ("sqrshrn", "sqrshrun", "uqrshrn")]
 
 CASES = FP + INT + LANE + MEM + FLAGS + MORE + CRASH + HALVING + ABS_LONG + SAT_SHIFT + ROUND_HIGH + SAT_LIMITS
+
+###############
+# pairwise extrema, absolute comparisons and saturating arithmetic
+###############
+FLOAT_PAIR = {
+    "h": {1: h8(0x8000, 0, 0x7c01, 0xfe34, 1, 0xfc00, 0x4200, 0xba00), 2: h8(0x3c00, 0xbc00, 0, 1, 0x7c00, 0x7e01, 0xc000, 0x4000)},
+    "s": {1: w4(NZ, 0, S1, Q2), 2: w4(ONE, NZ | ONE, DEN, NINF)},
+    "d": {1: (SD1, QD2), 2: (NINFD, DEND)},
+}
+CASES += [case(f"{op} {v}", f"{op} v2.{v}, v1.{v}, v2.{v}", EDGE)
+          for op in ("sminp", "smaxp", "uminp", "umaxp") for v in ("8b", "16b", "4h", "8h", "2s", "4s")]
+for op in ("fminp", "fmaxp", "fminnmp", "fmaxnmp", "facgt", "facge"):
+    for v in ("4h", "8h", "2s", "4s", "2d"):
+        CASES.append(case(f"{op} {v}", f"{op} v1.{v}, v1.{v}, v2.{v}", FLOAT_PAIR[v[-1]]))
+    for kind, values in FLOAT_PAIR.items():
+        args = f"{kind}1, v1.2{kind}" if op.endswith("p") else f"{kind}1, {kind}1, {kind}2"
+        CASES.append(case(f"{op} scalar {kind}", f"{op} {args}", values))
+for shape in ("8b", "16b", "4h", "8h", "2s", "4s", "2d", "b", "h", "s", "d"):
+    bits = {"b": 8, "h": 16, "s": 32, "d": 64}[shape[-1]]
+    dst, src = (f"v1.{shape}", f"v2.{shape}") if len(shape) > 1 else (shape + "1", shape + "2")
+    minimum = (1 << (bits - 1), 0xffffffffffffffff)
+    for op in ("sqabs", "sqneg"):
+        CASES.append(case(f"{op} {shape}", f"{op} {dst}, {dst}", {1: minimum}))
+    for op in ("sqadd", "sqsub", "uqadd", "uqsub"):
+        CASES.append(case(f"{op} {shape}", f"{op} {dst}, {dst}, {src}", EDGE))
+    CASES.append(case(f"sqshlu {shape}", f"sqshlu {dst}, {dst}, #{bits-1}", EDGE))
+    for op in ("sqshl", "uqshl"):
+        for shift in (0, bits-1):
+            CASES.append(case(f"{op} {shape} #{shift}", f"{op} {dst}, {dst}, #{shift}", EDGE))
+    for op in ("sqrshl", "uqrshl", "sqshl", "uqshl"):
+        for shift in (-128, -bits-1, -bits, -1, 0, 1, bits-1, bits, 127):
+            CASES.append(case(f"{op} {shape} {shift}", f"{op} {dst}, {dst}, {src}",
+                              {1: minimum, 2: (0x123400 | (shift & 255), 0xff00807f01fffe02)}))
+
+CASES += [case(f"{op} {dst} narrow", f"{op} {dst}1, {src}1, #3", EDGE)
+          for op in ("sqshrn", "uqshrn", "sqshrun", "sqrshrn", "uqrshrn", "sqrshrun")
+          for dst, src in (("b", "h"), ("h", "s"), ("s", "d"))]
+ROUND_INPUTS = {
+    "s": [w4(Q1, S2, INF, NINF), w4(fb(-0.5), fb(1.5), fb(2.5), NZ),
+          w4(fb(2**31), fb(2**31 - 128), fb(-(2**31)), fb(2**63))],
+    "d": [(QD1, SD2), (INFD, NINFD), (db(-0.5), db(2.5)), (db(2**31 - 0.5), db(-(2**31) - 0.75)),
+          (db(2**63), db(2**63 - 1024)), (NZD, DEND)],
+}
+for op in ("frint32x", "frint32z", "frint64x", "frint64z"):
+    for shape in ("2s", "4s", "2d", "s", "d"):
+        reg = f"v1.{shape}" if len(shape) > 1 else shape + "1"
+        for i, values in enumerate(ROUND_INPUTS[shape[-1]]):
+            CASES.append(case(f"{op} {shape} {i}", f"{op} {reg}, {reg}", {1: values}))
+
+for v in ("4h", "8h", "2s", "4s", "2d"):
+    for angle in (90, 270):
+        for i, values in enumerate((FLOAT_PAIR[v[-1]], EDGE)):
+            CASES.append(case(f"fcadd {v} {angle} {i}", f"fcadd v2.{v}, v1.{v}, v2.{v}, #{angle}", values))
+for op in ("sqdmull", "sqdmlal", "sqdmlsl"):
+    for narrow, wide, lanes in (("h", "s", 4), ("s", "d", 2)):
+        for i, values in enumerate((EDGE, {0: (2**64-1, 1), 1: (0x8000800080008000, 0), 2: (0x8000800080008000, 0)},
+                                    {0: (2**64-1, 1), 1: (0x8000000080000000, 0), 2: (0x8000000080000000, 0)})):
+            for indexed in (False, True):
+                lane = f"v2.{narrow}[{2*lanes-1}]"
+                rhs = lane if indexed else narrow + "2"
+                CASES.append(case(f"{op} {narrow} {i} {indexed}", f"{op} {wide}0, {narrow}1, {rhs}", values))
+                for suffix, n in (("", lanes), ("2", 2*lanes)):
+                    rhs = lane if indexed else f"v2.{n}{narrow}"
+                    CASES.append(case(f"{op}{suffix} {n}{narrow} {i} {indexed}",
+                                      f"{op}{suffix} v1.{lanes}{wide}, v1.{n}{narrow}, {rhs}", values))

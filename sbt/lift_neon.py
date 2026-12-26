@@ -54,11 +54,14 @@ ELEM = {"add": ("{a}+{b}", "u"), "sub": ("{a}-{b}", "u"), "mul": ("(uint64_t){a}
         "frinta": ("n_frint{S}({fa},0)", "f"), "frintm": ("n_frint{S}({fa},1)", "f"),
         "frintp": ("n_frint{S}({fa},2)", "f"), "frintz": ("n_frint{S}({fa},3)", "f"),
         "fcmeq": ("({fa}=={fb})?{M}:0", "u"), "fcmge": ("({fa}>={fb})?{M}:0", "u"),
+        "facgt": ("fabs({fa})>fabs({fb})?{M}:0", "u"), "facge": ("fabs({fa})>=fabs({fb})?{M}:0", "u"),
         "fcmgt": ("({fa}>{fb})?{M}:0", "u"), "fcmle": ("({fa}<={fb})?{M}:0", "u"), "fcmlt": ("({fa}<{fb})?{M}:0", "u"),
         "fcvtzs": ("n_cvts((double){fa}*{P},{E})", "u"), "fcvtzu": ("n_cvtu((double){fa}*{P},{E})", "u"),
         "scvtf": ("({T}){sa}/{P}", "f"), "ucvtf": ("({T}){a}/{P}", "f"),
         "fmax": ("n_fmax{S}({fa},{fb})", "f"), "fmin": ("n_fmin{S}({fa},{fb})", "f"),
         "frintn": ("n_frint{S}({fa},4)", "f"), "frintx": ("n_frint{S}({fa},5)", "f"), "frinti": ("n_frint{S}({fa},5)", "f"),
+        **{f"frint{bits}{mode}": ("n_frint_bound{S}({fa},%d,%d)" % (bits, rounding), "f")
+           for bits in (32, 64) for mode, rounding in (("x", 5), ("z", 3))},
         "frecpe": ("n_frecpe({a},{E})", "u"), "frsqrte": ("n_frsqrte({a},{E})", "u"),
         "frecps": ("n_frecps{S}({fa},{fb})", "f"), "frsqrts": ("n_frsqrts{S}({fa},{fb})", "f"),
         "sqdmulh": ("n_sqdmulh({sa},{sb},{E},0)", "u"), "sqrdmulh": ("n_sqdmulh({sa},{sb},{E},1)", "u"),
@@ -66,13 +69,17 @@ ELEM = {"add": ("{a}+{b}", "u"), "sub": ("{a}-{b}", "u"), "mul": ("(uint64_t){a}
         "sabd": ("{sa}>{sb}?(uint64_t)({sa}-{sb}):(uint64_t)({sb}-{sa})", "u"), "uabd": ("{a}>{b}?{a}-{b}:{b}-{a}", "u"),
         "uqadd": ("n_satu((__int128){a}+{b},{E})", "u"), "uqsub": ("n_satu((__int128){a}-(__int128){b},{E})", "u"),
         "sqadd": ("n_sats((__int128){sa}+{sb},{E})", "u"), "sqsub": ("n_sats((__int128){sa}-(__int128){sb},{E})", "u"),
+        "sqneg": ("n_sats(-(__int128){sa},{E})", "u"), "sqabs": ("n_sats({sa}<0?-(__int128){sa}:{sa},{E})", "u"),
+        "sqshlu": ("n_satu((__int128){sa}*((__int128)1<<{N}),{E})", "u"),
+        "sqrshl": ("(int8_t){b}<0?n_srshl({sa},{b}):n_sqshl({sa},{b},{E})", "u"),
+        "uqrshl": ("n_uqshl({a},{b},{E},1)", "u"), "uqshl": ("n_uqshl({a},{b},{E},0)", "u"),
         "sqshl": ("n_sqshl({sa},{b},{E})", "u"), "srshl": ("n_srshl({sa},{b})", "u"), "urshl": ("n_urshl({a},{b})", "u"),
         "srshr": ("n_srshl({sa},(uint64_t)-{N})", "u"), "urshr": ("n_urshl({a},(uint64_t)-{N})", "u"),
         "srsra": ("{d}+n_srshl({sa},(uint64_t)-{N})", "u"), "ursra": ("{d}+n_urshl({a},(uint64_t)-{N})", "u"),
         **{"fcvt%s%s" % (r, u): ("n_cvt%s((double)n_frint{S}({fa},%d),{E})" % (u, k), "u")
            for r, k in (("a", 0), ("m", 1), ("p", 2), ("n", 4)) for u in "su"}}
 HALF_F32 = {"fmax", "fmin", "fmaxnm", "fminnm", "frinta", "frintm", "frintp", "frintz", "frintn", "frintx", "frinti",
-            "fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt", "fcvtzs", "fcvtzu",
+            "fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt", "facgt", "facge", "fcvtzs", "fcvtzu",
             "fcvtas", "fcvtau", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtns", "fcvtnu"}
 HALF_EXACT = {"fadd": "s_fadd16({a},{b})", "fsub": "s_fsub16({a},{b})", "fmul": "s_fmul16({a},{b})",
               "fdiv": "s_fdiv16({a},{b})", "fabd": "(s_fsub16({a},{b})&0x7fffu)",
@@ -80,7 +87,11 @@ HALF_EXACT = {"fadd": "s_fadd16({a},{b})", "fsub": "s_fsub16({a},{b})", "fmul": 
               "fsqrt": "s_sqrt16({a})", "scvtf": "s_i2h({a},16,0,{N})", "ucvtf": "s_i2h({a},16,1,{N})"}   # exact binary16 via double / integer
 SCALAR = {"shl", "ushr", "sshr", "sli", "sri", "cmeq", "cmhi", "cmhs", "cmgt", "cmge", "fmax", "fmin", "frintn", "frintx", "frinti", "frecpe", "frsqrte",
           "frecps", "frsqrts", "sqdmulh", "sqrdmulh", "frintz", "srshr", "urshr", "srsra", "ursra"}  # scalar forms lift_scalar does not claim
-REG_ONLY = {"sqshl", "srshl", "urshl"}                                 # register-shift forms; the #imm forms differ
+SCALAR |= {"facgt", "facge", "sqabs", "sqneg", "sqshlu", "sqrshl", "uqrshl", "sqadd", "sqsub", "uqadd", "uqsub"}
+QDMUL = {"sqdmull": 0, "sqdmlal": 1, "sqdmlsl": -1}
+SCALAR |= set(QDMUL) | {"sqshl", "uqshl", "sqshrn", "uqshrn", "sqshrun", "sqrshrn", "uqrshrn", "sqrshrun",
+           "frint32x", "frint32z", "frint64x", "frint64z"}
+REG_ONLY = {"srshl", "urshl", "sqrshl", "uqrshl"}
 AES_OP = {"aese": 0, "aesd": 1, "aesmc": 2, "aesimc": 3}
 ABS_LONG = ("uabdl", "sabdl", "uabal", "sabal")
 LONG = {**{op: ("{d}+" if op.endswith("al") else "") + "n_absdiff({x},{y})" for op in ABS_LONG},
@@ -102,6 +113,7 @@ ADDLP = {"uaddlp": ("u", False), "saddlp": ("s", False), "uadalp": ("u", True), 
 DOT = {"sdot": ("s", "s"), "udot": ("u", "u"), "usdot": ("u", "s"), "sudot": ("s", "u")}
 MMLA = {"smmla": ("s", "s"), "ummla": ("u", "u"), "usmmla": ("u", "s")}
 FREDUCE = {"fmaxnmv": "fmaxnm", "fminnmv": "fminnm", "fmaxv": "fmax", "fminv": "fmin"}
+PAIR_EXTREMA = {"sminp", "smaxp", "uminp", "umaxp", "fminp", "fmaxp", "fminnmp", "fmaxnmp"}
 CRYPTO = {"sha1c": "n_sha1hash({d},{ns},{m},0)", "sha1p": "n_sha1hash({d},{ns},{m},1)", "sha1m": "n_sha1hash({d},{ns},{m},2)",
           "sha1h": "n_sha1h({ns})", "sha1su0": "n_sha1su0({d},{n},{m})", "sha1su1": "n_sha1su1({d},{n})",
           "sha256h": "n_sha256hash({d},{n},{m},1)", "sha256h2": "n_sha256hash({n},{d},{m},0)",
@@ -149,6 +161,8 @@ static inline T n_fsqrt##S(T a){if(a!=a)return n_quiet##S(a); if(a<0)return n_fl
 static inline T n_rne##S(T a){T t=trunc##F(a); return fabs##F(a-t)==(T)0.5?2*round##F(a/2):round##F(a);} \
 static inline T n_frint##S(T a,int m){if(a!=a)return n_quiet##S(a); \
   return m==0?round##F(a):m==1?floor##F(a):m==2?ceil##F(a):m==3?trunc##F(a):m==4?n_rne##S(a):rint##F(a);} \
+static inline T n_frint_bound##S(T a,int bits,int mode){T r=n_frint##S(a,mode), hi=bits==32?(T)0x1p31:(T)0x1p63; \
+  return r>=-hi && r<hi ? r : -hi;} \
 static inline T n_fmax##S(T a,T b){if(a!=a||b!=b)return n_nan2##S(a,b); if(a==b)return n_flt##S(n_bits##S(a)&n_bits##S(b)); return a>b?a:b;} \
 static inline T n_fmin##S(T a,T b){if(a!=a||b!=b)return n_nan2##S(a,b); if(a==b)return n_flt##S(n_bits##S(a)|n_bits##S(b)); return a<b?a:b;} \
 static inline T n_frecps##S(T a,T b){if((isinf(a)&&b==0)||(a==0&&isinf(b)))return (T)2; return n_fma##S((T)2,n_fneg##S(a),b);} \
@@ -204,12 +218,21 @@ static inline float n_h2fq(uint64_t h){float f=n_h2f(h); return f!=f?n_flt32(n_b
 static inline uint64_t n_sats(__int128 v,int e){__int128 hi=((__int128)1<<(e-1))-1, lo=-hi-1; return (uint64_t)(v>hi?hi:v<lo?lo:v);}
 static inline uint64_t n_absdiff(int64_t a,int64_t b){return a>b?a-b:b-a;}
 static inline uint64_t n_satu(__int128 v,int e){__int128 hi=((__int128)1<<e)-1; return (uint64_t)(v>hi?hi:v<0?0:v);}
+static inline uint64_t n_qdmul_long(int64_t d,int64_t a,int64_t b,int e,int op){
+  __int128 product=(__int128)a*b*2, hi=((__int128)1<<(e-1))-1;
+  if(product>hi) product=hi; /* min * min saturates before the separate accumulation */
+  return op?n_sats(d+op*product,e):(uint64_t)product;
+}
 static inline uint64_t n_sqshl(int64_t a,uint64_t b,int e){int s=(int8_t)(uint8_t)b; if(s<0) return (uint64_t)(a>>(-s>63?63:-s));
   if(a==0) return 0; if(s>=e) return n_sats(a<0?-((__int128)1<<100):((__int128)1<<100),e); return n_sats((__int128)((unsigned __int128)(__int128)a<<s),e);}
 static inline uint64_t n_srshl(int64_t a,uint64_t b){int s=(int8_t)(uint8_t)b; if(s>=0) return s>=64?0:(uint64_t)a<<s;
   if(-s>64) return 0; return (uint64_t)(((__int128)a+((__int128)1<<(-s-1)))>>-s);}
 static inline uint64_t n_urshl(uint64_t a,uint64_t b){int s=(int8_t)(uint8_t)b; if(s>=0) return s>=64?0:a<<s;
   if(-s>64) return 0; return (uint64_t)(((unsigned __int128)a+((unsigned __int128)1<<(-s-1)))>>-s);}
+static inline uint64_t n_uqshl(uint64_t a,uint64_t b,int e,int round){int s=(int8_t)(uint8_t)b;
+  if(s<0) return round?n_urshl(a,b):n_ushl(a,b);
+  if(s>=e) return a?(UINT64_MAX>>(64-e)):0;
+  return n_satu((__int128)a<<s,e);}
 static inline uint32_t n_rol32(uint32_t x,int n){n&=31; return n?(x<<n)|(x>>(32-n)):x;}
 static inline uint32_t n_ror32(uint32_t x,int n){return n_rol32(x,32-(n&31));}
 static inline uint64_t n_ror64(uint64_t x,int n){n&=63; return n?(x>>n)|(x<<(64-n)):x;}
@@ -323,6 +346,7 @@ def lift_elem(ins: object, m: str, ops: list) -> str:
     d, a = vinfo(ins, ops[0]), vinfo(ins, ops[1])
     b, imm = third_op(ins, ops, 2)
     tmpl, rk = ELEM[m]
+    if m in ("sqshl", "uqshl") and b is None: tmpl = tmpl.replace("{b}", "{N}")
     if m in REG_ONLY and b is None: raise NotImplementedError("neon:%s #imm" % m)
     e, n = (64, max(1, wbits(d) // 64)) if m in BITWISE else (d[2], d[3])
     half = e == 16 and ("{f" in tmpl or rk == "f")                     # exact via double/s_*16 or exact f32 ops
@@ -370,6 +394,35 @@ def lift_aba(ins: object, m: str, ops: list) -> str:
             (f"_r.{vu} = _d.{vu} + (__builtin_elementwise_max(_a.{vu}, _b.{vu})"
              f" - __builtin_elementwise_min(_a.{vu}, _b.{vu}));")]
     return finish([("a", a[1]), ("b", b[1]), ("d", d[1])], "{0}", body, wbits(d), d[1])
+
+def lift_qdmul_long(ins: object, m: str, ops: list) -> str:
+    """Signed doubling multiplies with independently saturated product and sum or difference."""
+    d, a, b = [vinfo(ins, op) for op in ops]
+    e, n = d[2], d[3]
+    off = n if m.endswith("2") else 0
+    op = QDMUL[m.removesuffix("2")]
+    body = []
+    for j in range(n):
+        acc = el("_d", e, j, "s")
+        x = el("_a", e // 2, off + j, "s")
+        y = el("_b", e // 2, b[4] if b[4] >= 0 else off + j, "s")
+        body.append(f"_r.u{e}[{j}]=n_qdmul_long({acc},{x},{y},{e},{op});")
+    return finish([("a", a[1]), ("b", b[1]), ("d", d[1])], "{0}", body, wbits(d), d[1])
+
+def lift_fcadd(ins: object, m: str, ops: list) -> str:
+    """Rotate the second complex input by a quarter turn before adding each component."""
+    d, a, b = [vinfo(ins, op) for op in ops[:3]]
+    e, angle = d[2], ops[3].imm
+    if angle not in (90, 270): raise NotImplementedError(f"neon:{m} rotation {angle}")
+    kind = "u" if e == 16 else "f"
+    add = "s_fadd16" if e == 16 else f"n_fadd{e}"
+    body = []
+    for j in range(d[3]):
+        y = el("_b", e, j ^ 1, kind)
+        if (j % 2 == 0) == (angle == 90):
+            y = f"({y}^0x8000u)" if e == 16 else f"n_fneg{e}({y})"
+        body.append(f"_r.{kind}{e}[{j}]={add}(_a.{kind}{e}[{j}],{y});")
+    return finish([("a", a[1]), ("b", b[1])], "{0}", body, wbits(d), d[1])
 
 def lift_long(ins: object, m: str, ops: list) -> str:
     """Widening ops (ushll/sshll/shll, *addl/*subl, *addw/*subw, *mull), '2' forms read the high half."""
@@ -464,6 +517,26 @@ def lift_tbl(ins: object, m: str, ops: list) -> str:
             "if(_k<%d) _r.u8[_j]=_t[_k>>4].u8[_k&15]; } %s c->V[%d]=_r; }"
             % (len(tabs), ",".join("c->V[%d]" % t[1] for t in tabs), x[1], "c->V[%d]" % d[1] if m == "tbx" else "{0}",
                nb, 16 * len(tabs), CLEAR[wbits(d)], d[1]))
+
+def lift_pair_extrema(ins: object, m: str, ops: list) -> str:
+    """Reduce adjacent pairs from each source, including the single-pair floating scalar forms."""
+    d, *sources = [vinfo(ins, o) for o in ops]
+    e = d[2]
+    regs = [(r, src[1]) for r, src in zip("ab", sources)]
+    body: list[str] = []
+    for reg, src in zip("ab", sources):
+        for j in range(0, src[3], 2):
+            a, b = (el("_" + reg, e, k, "u") for k in (j, j + 1))
+            if m.startswith("f"):
+                x, y = (f"n_h2f({a})", f"n_h2f({b})") if e == 16 else (el("_" + reg, e, j, "f"), el("_" + reg, e, j + 1, "f"))
+                value = f"n_{m[:-1]}{max(e, 32)}({x},{y})"
+                if e == 16: value = f"n_f2h({value})"
+                kind = "u" if e == 16 else "f"
+            else:
+                tmpl, kind = ELEM[m[:-1]]
+                value = tmpl.format(a=a, b=b, sa=el("_" + reg, e, j, "s"), sb=el("_" + reg, e, j + 1, "s"))
+            body.append(f"_r.{kind}{e}[{len(body)}]={value};")
+    return finish(regs, "{0}", body, wbits(d), d[1])
 
 def lift_pairwise(ins: object, m: str, ops: list) -> str:
     """addp/faddp vector: element j = op(concat(a,b)[2j], concat(a,b)[2j+1])."""
@@ -628,12 +701,14 @@ def lift_crypto(ins: Any, m: str, ops: list) -> str:
 DISPATCH = {**{k: lift_elem for k in ELEM}, "orr": lift_imm_or_elem, "bic": lift_imm_or_elem,
             "uaba": lift_aba, "saba": lift_aba,
             **{k: lift_long for k in LONG}, **{k + "2": lift_long for k in LONG},
+            **{k + suffix: lift_qdmul_long for k in QDMUL for suffix in ("", "2")}, "fcadd": lift_fcadd,
             **{k: lift_narrow for k in NARROW}, **{k + "2": lift_narrow for k in NARROW},
             "fcvtl": lift_fcvtl, "fcvtl2": lift_fcvtl,
             **{k: lift_perm for k in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "ext", "rev16", "rev32", "rev64")},
             "tbl": lift_tbl, "tbx": lift_tbl, "addp": lift_reduce, "faddp": lift_reduce,
             **{k: lift_reduce for k in ("addv", "uaddlv", "saddlv", "umaxv", "uminv", "smaxv", "sminv")},
             **{k: lift_dot for k in (*DOT, *MMLA)}, "movi": lift_modimm, "mvni": lift_modimm, "fmov": lift_fmov,
+            **{k: lift_pair_extrema for k in PAIR_EXTREMA},
             **{k: lift_lane for k in ("dup", "mov", "ins", "umov", "smov")},
             **{k: lift_mem for k in ("ld1", "ld2", "ld3", "ld4", "ld1r", "ld2r", "ld3r", "ld4r", "st1", "st2", "st3", "st4")},
             **{k: lift_aes for k in AES_OP}, "pmull": lift_pmull, "pmull2": lift_pmull,
