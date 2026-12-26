@@ -160,6 +160,17 @@ def test_bundle_portable(tmp: str) -> list[tuple[str, str]]:
                         "exit=%d out=%r err=%r" % (pkg.returncode, pkg.stdout.strip(), pkg.stderr.strip())))
     if pkg.returncode != 0: return rows
 
+    saved = os.path.join(work_dir, os.listdir(work_dir)[0])
+    copy = os.path.join(tmp, "reused", "Demo.app")
+    reuse = [PY, os.path.join(ROOT, "tools", "bundle_app.py"), orig_app, copy, "--reuse=" + saved]
+    unsafe = run(reuse + ["--ui-guard-off"])
+    rows.append(verdict("reject_guard_change", unsafe.returncode != 0 and not os.path.exists(copy), unsafe.stderr))
+    repacked = run(reuse)
+    rows.append(verdict("repack", repacked.returncode == 0 and "plugins: 2" in repacked.stdout, repacked.stderr))
+    with open(os.path.join(saved, "image0.bin"), "ab") as f: f.write(b"X")
+    altered = run([*reuse[:3], copy + ".other.app", reuse[-1]])
+    rows.append(verdict("reject_altered_build", altered.returncode != 0 and "changed" in altered.stderr, altered.stderr))
+
     moved_app = os.path.join(tmp, "moved", "Moved.app")
     os.makedirs(os.path.dirname(moved_app), exist_ok=True)
     shutil.move(built_app, moved_app)

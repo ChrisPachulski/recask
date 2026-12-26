@@ -1,0 +1,13 @@
+{
+  "schema": "recask.sites.v1",
+  "source": "synthetic",
+  "images": [{"name": "byte-products"}, {"name": "sample-conversion"}],
+  "sites": [
+    [0, 0, "209c824e", "usdot"],
+    [0, 4, "20ac824e", "usmmla"],
+    [0, 8, "e7f82c0f", "sudot"],
+    [1, 0, "215ca04e", "sqrshl"],
+    [1, 4, "27eca36e", "facgt"],
+    [1, 8, "20e8216e", "frint32x"]
+  ]
+}

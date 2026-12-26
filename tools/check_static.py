@@ -23,12 +23,14 @@ ALLOWED_IMPORTS = {                                                             
     "recompile_cf": frozenset(),
     "lift_scalar": frozenset({"cgen"}),
     "lift_neon": frozenset({"cgen"}),
+    "lift_cache": frozenset({"lift_neon"}),
+    "compatibility": frozenset({"gdyld_load", "recompile"}),
     "recompile_abi": frozenset({"recompile_cf"}),
     "recompile": frozenset({"cgen", "lift_scalar", "lift_neon", "recompile_cf", "recompile_abi"}),
     "gdyld_load": frozenset({"macho"}),
     "gswift_iface": frozenset({"gswift_ir"}),
     "gswift": frozenset({"gswift_ir", "gswift_iface"}),
-    "gdyld": frozenset({"macho", "recompile", "gswift", "gdyld_load", "gdyld_hdr"}),
+    "gdyld": frozenset({"macho", "recompile", "gswift", "gdyld_load", "gdyld_hdr", "lift_cache", "compatibility"}),
 }
 SP_WRITE_RE = re.compile(r"c->SP\s*=")
 SP_ALLOWED_LINES = ("SPILL_TEXT =", 'replace("GD_SPW;"')               # infrastructure sites in recompile_abi.py / recompile.py

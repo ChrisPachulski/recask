@@ -100,6 +100,12 @@ Three things to know before your own program:
 - **The output directory is portable.** `translated` locates `image0.bin`, `image1.bin`, ... next to itself (or under `../Resources/recask/` when packaged into a `.app` bundle via `tools/bundle_app.py`), using the original build directory if the first image is absent beside a standalone executable. The loader checks each image against its compiled size and SHA-256 digest.
 - **CLI options.** `tools/translate.py` accepts `--ui-guard-off` (allow window-server, AppKit and GPU calls), `--scan-bundle` (include arm64-only plugins/frameworks in the enclosing `.app` for lazy `dlopen`), and `--extra-dylib=<path>` (repeatable). To turn an arm64 `.app` into a portable, locally re-signed Intel `.app`, run `sbtenv/bin/python tools/bundle_app.py <Input.app> <Output.app> --ui-guard-off`. Choose a new destination outside the input bundle. Signing and verification finish before publication.
 
+## Check compatibility and repeat a build
+
+Run `sbtenv/bin/python tools/compat.py analyze My.app --output scan.json` to screen a bundle and compile its host bridge without running the app. Pass a thin arm64 executable instead for a command-line program. Use `--host-only` to isolate SDK and ABI issues.
+
+For repeat translations, set `GDYLD_LIFT_CACHE="$PWD/sbt/build/lift-cache"` in the build environment. See [incremental builds](docs/incremental.md) for replaying failures, recovering interrupted jobs, running family tests and repackaging without recompiling.
+
 ## What it runs
 
 Four programs, each with a script under `examples/` that downloads its inputs at pinned hashes and checks the result.

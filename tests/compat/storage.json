@@ -1,0 +1,12 @@
+{
+  "schema": "recask.sites.v1",
+  "source": "synthetic",
+  "images": [{"name": "atomic-operations"}, {"name": "byte-order"}],
+  "sites": [
+    [0, 0, "4100030b", "add"],
+    [0, 4, "207c5fc8", "ldxr"],
+    [0, 8, "417c00c8", "stxr"],
+    [1, 0, "200cc0da", "rev"],
+    [1, 4, "e0079f1a", "cset"]
+  ]
+}

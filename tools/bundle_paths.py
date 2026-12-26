@@ -3,7 +3,19 @@
 # imports and constants
 ###############
 from __future__ import annotations
-import ctypes, os
+import ctypes, os, plistlib
+
+def main_executable(app_path: str) -> tuple[str, str]:
+    """Return (CFBundleExecutable name, absolute path to Contents/MacOS/<exe>) from Info.plist."""
+    plist_path = bundle_path(app_path, "Contents", "Info.plist")
+    if not os.path.isfile(plist_path): raise SystemExit("bundle_app.py: missing Info.plist in %s" % app_path)
+    with open(plist_path, "rb") as f: info = plistlib.load(f)
+    name = info.get("CFBundleExecutable")
+    if not isinstance(name, str) or not name:
+        raise SystemExit("bundle_app.py: CFBundleExecutable missing in %s" % plist_path)
+    exe = bundle_path(app_path, "Contents", "MacOS", name)
+    if not os.path.isfile(exe): raise SystemExit("bundle_app.py: executable not found: %s" % exe)
+    return name, exe
 
 ###############
 # functions

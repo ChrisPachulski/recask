@@ -7,21 +7,23 @@ Run bare: sbtenv/bin/python tools/bundle_app.py <input.app> <output.app> [--ui-g
 # imports and constants
 ###############
 from __future__ import annotations
-import os, plistlib, shutil, subprocess, sys, tempfile
+import hashlib, json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
 
-from bundle_paths import bundle_path, publish, validate_paths
+from bundle_paths import bundle_path, main_executable, publish, validate_paths
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "sbt"))
 import gdyld  # noqa: E402  (the translator library)
+import compatibility  # noqa: E402
 
 USAGE = ("usage: bundle_app.py <input.app> <output.app> [--ui-guard-off] "
-         "[--sign=<identity>|--no-sign] [--no-scan] [--work=<dir>] [--extra-dylib=<path>]")
+         "[--sign=<identity>|--no-sign] [--no-scan] [--work=<dir>|--reuse=<build-dir>] [--extra-dylib=<path>]")
 
 ###############
 # helpers
 ###############
-def parse_cli(argv: list[str]) -> tuple[str, str, bool, str | None, bool, str | None, list[str]]:
+def parse_cli(argv: list[str]) -> tuple[str, str, bool, str | None, bool, str | None, list[str], str | None]:
     """Parse CLI arguments into (in_app, out_app, ui_guard, sign_id, scan, work_dir, extra_dylibs)."""
     if not argv or "-h" in argv or "--help" in argv:
         print(USAGE)
@@ -32,27 +34,31 @@ def parse_cli(argv: list[str]) -> tuple[str, str, bool, str | None, bool, str | 
     ui_guard, scan, extras = True, True, []
     sign_id: str | None = "-"
     work_dir: str | None = None
+    reuse: str | None = None
     for o in opts:
         if o == "--ui-guard-off": ui_guard = False
         elif o == "--no-sign": sign_id = None
         elif o == "--no-scan": scan = False
         elif o.startswith("--sign=") and len(o) > len("--sign="): sign_id = o.split("=", 1)[1]
         elif o.startswith("--work=") and len(o) > len("--work="): work_dir = os.path.abspath(o.split("=", 1)[1])
+        elif o.startswith("--reuse=") and len(o) > len("--reuse="): reuse = os.path.abspath(o.split("=", 1)[1])
         elif o.startswith("--extra-dylib=") and len(o) > len("--extra-dylib="): extras.append(os.path.abspath(o.split("=", 1)[1]))
         else: raise SystemExit(USAGE)
-    return os.path.abspath(pos[0]), os.path.abspath(pos[1]), ui_guard, sign_id, scan, work_dir, extras
+    if reuse and work_dir: raise SystemExit(USAGE)
+    return os.path.abspath(pos[0]), os.path.abspath(pos[1]), ui_guard, sign_id, scan, work_dir, extras, reuse
 
-def main_executable(app_path: str) -> tuple[str, str]:
-    """Return (CFBundleExecutable name, absolute path to Contents/MacOS/<exe>) from Info.plist."""
-    plist_path = bundle_path(app_path, "Contents", "Info.plist")
-    if not os.path.isfile(plist_path): raise SystemExit("bundle_app.py: missing Info.plist in %s" % app_path)
-    with open(plist_path, "rb") as f: info = plistlib.load(f)
-    name = info.get("CFBundleExecutable")
-    if not isinstance(name, str) or not name:
-        raise SystemExit("bundle_app.py: CFBundleExecutable missing in %s" % plist_path)
-    exe = bundle_path(app_path, "Contents", "MacOS", name)
-    if not os.path.isfile(exe): raise SystemExit("bundle_app.py: executable not found: %s" % exe)
-    return name, exe
+def file_hash(path: Path) -> str:
+    sha = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""): sha.update(block)
+    return sha.hexdigest()
+
+def receipt(folder: str, inputs: list, hosts: dict, guard: bool) -> dict:
+    """Bind a successful translation to the guest graph, native libraries and exact output bytes."""
+    outputs = ["translated"] + [f"image{k}.bin" for k in range(len(inputs))]
+    return {"version": 1, "ui_guard": guard, "inputs": inputs,
+            "hosts": {name: [path, file_hash(Path(path))] for name, path in hosts.items()},
+            "outputs": {name: file_hash(Path(bundle_path(folder, name))) for name in outputs}}
 
 def run_cmd(cmd: list[str], label: str) -> None:
     """Run a subprocess command and exit cleanly with stderr on failure."""
@@ -74,33 +80,46 @@ def stage_bundle(in_app: str, out_app: str, exe_name: str, work_dir: str, sign_i
         run_cmd(["codesign", "--verify", "--deep", "--strict", out_app], "codesign --verify")
 
 def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, scan: bool, work_dir: str | None,
-               extra_dylibs: list[str]) -> None:
+               extra_dylibs: list[str], reuse: str | None) -> None:
     """Translate in_app and build a portable, re-signed x86-64 bundle at out_app."""
-    validate_paths(in_app, out_app, work_dir)
+    validate_paths(in_app, out_app, reuse or work_dir)
     exe_name, exe_path = main_executable(in_app)
     extras = list(extra_dylibs)
     if scan: extras = list(dict.fromkeys(extras + gdyld.scan_bundle(exe_path)))
-    sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=True).stdout.strip()
-    tmp = tempfile.TemporaryDirectory(prefix="recask_bundle_") if work_dir is None else None
+    tmp = tempfile.TemporaryDirectory(prefix="recask_bundle_") if not (work_dir or reuse) else None
     if work_dir: os.makedirs(work_dir, exist_ok=True)
-    wdir = tmp.name if tmp is not None else tempfile.mkdtemp(dir=work_dir, prefix="build-")
+    wdir = reuse or (tmp.name if tmp is not None else tempfile.mkdtemp(dir=work_dir, prefix="build-"))
     try:
         try:
-            res = gdyld.translate(exe_path, wdir, sdk, ui_guard=ui_guard, extra_dylibs=extras or None)
+            saved = Path(bundle_path(wdir, "bundle.json"))
+            if reuse:
+                graph = gdyld.load_images(exe_path, frozenset(), extras)
+                inputs = [compatibility.identity(i) for i in graph]
+                if json.loads(saved.read_text()) != receipt(wdir, inputs, graph[0]["host_files"], ui_guard):
+                    raise ValueError("bundle inputs, UI guard or build artifacts changed")
+                images = [bundle_path(wdir, f"image{k}.bin") for k in range(len(graph))]
+            else:
+                sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=True).stdout.strip()
+                res = gdyld.translate(exe_path, wdir, sdk, ui_guard=ui_guard, extra_dylibs=extras or None, require_supported=True)
+                if res["error"] or res["unsupported"]:
+                    raise SystemExit("bundle_app.py: build failed (unsupported=%d, error=%s)" % (
+                        len(res["unsupported"]), res["error"][-1000:] or "none"))
+                images = res["images"]
+                if work_dir:
+                    inputs = json.loads((Path(wdir) / "compatibility.json").read_text())["images"]
+                    compatibility.publish(saved, receipt(wdir, inputs, res["host_files"], ui_guard))
+                    print("reusable build:", wdir)
         except (ValueError, OSError, LookupError, MemoryError) as e:
             if isinstance(e, (KeyError, IndexError)): raise
             raise SystemExit("bundle_app.py: %s: %s" % (type(e).__name__, str(e)[-2000:])) from None
-        if res["error"] or res["unsupported"]:
-            raise SystemExit("bundle_app.py: build failed (unsupported=%d, error=%s)" % (
-                len(res["unsupported"]), res["error"][-1000:] or "none"))
         parent = os.path.dirname(out_app)
         os.makedirs(parent, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as staging:
             staged = os.path.join(staging, os.path.basename(out_app))
-            stage_bundle(in_app, staged, exe_name, wdir, sign_id, res["images"])
-            validate_paths(in_app, out_app, work_dir)
+            stage_bundle(in_app, staged, exe_name, wdir, sign_id, images)
+            validate_paths(in_app, out_app, reuse or work_dir)
             publish(staged, out_app)
-        nbins = len(res["images"])
+        nbins = len(images)
         print("bundled %s -> %s | images: %d | plugins: %d | signed: %s" % (
             os.path.basename(in_app), out_app, nbins, len(extras), sign_id if sign_id is not None else "no"))
     finally:

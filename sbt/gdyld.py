@@ -9,8 +9,11 @@ Library; proven by tests/adv/run_adv.py."""
 from __future__ import annotations
 import bisect, concurrent.futures, functools, hashlib, importlib, json, multiprocessing, os, re, resource, shutil, struct, subprocess, sys, time
 from typing import Any
+from pathlib import Path
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 import macho
+import lift_cache
+import compatibility
 import recompile as R
 import gswift
 from gdyld_load import (GUESTRT as GUESTRT, LIBOBJC, LIBUNWIND, MASK64, code_sections,
@@ -568,6 +571,7 @@ def write_chunks(out_dir: str, k: int, sources: Any, emit: Any) -> tuple[list, d
     tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}}
     for ads, src, ni, uns, res, fc, eh in sources:
         cur.append(src); addrs += ads; n += ni; ehs += [eh] if eh else []
+        tot.setdefault("data_sites", []).extend(compatibility.data_sites(src, uns))
         tot["unsupported"] += uns; tot["instructions"] += ni; tot["resumable"] += res
         if fc and "abi_fn" in fc: tot["abi_fn"].update(dict.fromkeys(ads, fc.pop("abi_fn")))
         if fc is None or any(fc.values()): tot["flags"].append((ads, fc))   # absent: no NZCV use crosses anything
@@ -716,19 +720,39 @@ def function_plan(img: dict) -> list[list[tuple[int, int, int]]] | None:
             if n >= CHUNK_INSNS: out.append(cur); cur, n = [], 0
     return out + [cur]
 
-def lift_chunk(img: dict, k: int, out_dir: str, pre: dict, sc: dict, j: int, recs: list) -> tuple[list, dict]:
-    """Chunk j of image k from its function records (function_plan): writes it and its C++ wrapper unit as write_chunks would; ([(path, j, addresses)] or [], totals as write_chunks')."""
+def render_chunk(img: dict, k: int, pre: dict, sc: dict, recs: list, deps: set[str] | None) -> tuple:
+    """Build relocatable source fragments and register facts, without output-directory paths."""
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True; md.skipdata = True   # macho.iter_functions' decoder
     cur, addrs, ehs = [], [], []
     tot: dict[str, Any] = {"unsupported": [], "instructions": 0, "resumable": 0, "flags": [], "eh_units": [], "abi_fn": {}}
     for s, e, o in recs:
         insns = list(md.disasm(img["data"][o:o + e - s], s))
+        if deps is not None: deps.update(i.mnemonic.split(".")[0] for i in insns)
         if len(insns) != (e - s) // 4: raise ValueError("%s: function 0x%x decoded to %d items, planned %d" % (img["path"], s, len(insns), (e - s) // 4))
         ads, src, ni, uns, res, fc, eh = function_source(img, k, pre["lift"], pre["ents"], CHUNK_CXX, sc, s, insns)
         cur.append(src); addrs += ads; ehs += [eh] if eh else []
+        tot.setdefault("data_sites", []).extend(compatibility.data_sites(src, uns))
         tot["unsupported"] += uns; tot["instructions"] += ni; tot["resumable"] += res
         if fc and "abi_fn" in fc: tot["abi_fn"].update(dict.fromkeys(ads, fc.pop("abi_fn")))
         if fc is None or any(fc.values()): tot["flags"].append((ads, fc))   # absent: no NZCV use crosses anything
+    return cur, addrs, ehs, tot
+
+def lift_chunk(img: dict, k: int, out_dir: str, pre: dict, sc: dict, j: int, recs: list) -> tuple[list, dict]:
+    """Restore or generate one chunk, always regenerating its prelude and output paths."""
+    cached = None
+    if "cache" in pre:
+        directory, versions = pre["cache"]
+        key = lift_cache.digest([directory.name, j, recs])
+        path = directory / (key + ".z")
+        cached = lift_cache.load(path, key, versions)
+        if cached is None:
+            deps: set[str] = set()
+            result = render_chunk(img, k, pre, sc, recs, deps)
+            lift_cache.save(path, key, {op: versions.get(op) for op in deps}, result)
+        else: result = cached
+    else: result = render_chunk(img, k, pre, sc, recs, None)
+    cur, addrs, ehs, tot = result
+    tot["cache_hit"] = cached is not None
     tot["eh_units"] += write_eh(out_dir, k, j, ehs)
     return write_chunk(out_dir, k, j, chunk_text(img, k, j, cur, addrs, cxx=CHUNK_CXX), addrs), tot
 
@@ -736,6 +760,7 @@ def merge_totals(parts: list[dict]) -> dict:
     """write_chunks' totals from per-chunk totals, in chunk order."""
     return {"unsupported": [u for p in parts for u in p["unsupported"]], "instructions": sum(p["instructions"] for p in parts),
             "resumable": sum(p["resumable"] for p in parts), "flags": [f for p in parts for f in p["flags"]],
+            "data_sites": [a for p in parts for a in p.get("data_sites", [])],
             "eh_units": [u for p in parts for u in p["eh_units"]], "abi_fn": {a: f for p in parts for a, f in p["abi_fn"].items()}}
 
 def lift_task(ctx: dict, task: tuple[int, int, int]) -> tuple[list, list, int, int]:
@@ -759,24 +784,35 @@ def lift_tasks(plans: list[list]) -> list[tuple[int, int, int]]:
 
 def lift_images(images: list, out_dir: str, host_gots: list[frozenset], jobs: int = LIFT_JOBS) -> tuple[list[dict], dict]:
     """lift_image of every image, in jobs forked worker processes when jobs > 1 and there are at least LIFT_MIN_CHUNKS chunks (files, totals and order identical to the serial lift: each chunk's functions come from function_plan, results merge in chunk order); ([lift_image result], worker stats)."""
-    plans = [function_plan(img) for img in images] if jobs > 1 else []
-    if jobs <= 1 or any(p is None for p in plans):
+    cache = os.environ.get("GDYLD_LIFT_CACHE")
+    plans = [function_plan(img) for img in images] if jobs > 1 or cache else []
+    if not plans or any(p is None for p in plans):
         return [lift_image(img, k, out_dir, g) for k, (img, g) in enumerate(zip(images, host_gots))], {"jobs": 1}
     good_plans = [p for p in plans if p is not None]
-    if sum(len(p) for p in good_plans) < LIFT_MIN_CHUNKS:
+    small = sum(len(p) for p in good_plans) < LIFT_MIN_CHUNKS
+    if small and not cache:
         return [lift_image(img, k, out_dir, g) for k, (img, g) in enumerate(zip(images, host_gots))], {"jobs": 1}
     pres = [lift_prep(img) for img in images]
+    if cache:
+        shared, versions = lift_cache.fingerprints()
+        for k, img in enumerate(images):
+            pres[k]["cache"] = (Path(cache) / lift_cache.image_key(img, k, shared, CHUNK_CXX, CHUNK_INSNS), versions)
     ctx = {"images": images, "pre": pres, "sc": [source_context(img, p["ents"]) for img, p in zip(images, pres)], "plan": good_plans, "out_dir": out_dir}
     tasks = lift_tasks(good_plans)
-    with concurrent.futures.ProcessPoolExecutor(min(jobs, len(tasks)), mp_context=multiprocessing.get_context("fork"),
-                                                initializer=lift_worker_init, initargs=(ctx,)) as pool:
-        done = list(pool.map(lift_task_forked, tasks))
+    if small or jobs <= 1:
+        done = [lift_task(ctx, t) for t in tasks]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(min(jobs, len(tasks)), mp_context=multiprocessing.get_context("fork"),
+                                                    initializer=lift_worker_init, initargs=(ctx,)) as pool:
+            done = list(pool.map(lift_task_forked, tasks))
     rss: dict[int, int] = {}
     for _c, _t, pid, r in done: rss[pid] = max(rss.get(pid, 0), r)
     by_img = [[d for t, d in zip(tasks, done) if t[0] == k] for k in range(len(images))]
     out = [lift_finish(img, k, out_dir, pres[k], [c for d in ds for c in d[0]], merge_totals([t for d in ds for t in d[1]]), host_gots[k])
            for k, (img, ds) in enumerate(zip(images, by_img))]
-    return out, {"jobs": len(rss), "tasks": len(tasks), "worker_peak_rss_mb": sorted(round(v / 2 ** 20) for v in rss.values())}
+    return out, {"jobs": len(rss), "tasks": len(tasks), "chunks": sum(len(p) for p in good_plans),
+                 "cache_hits": sum(t["cache_hit"] for d in done for t in d[1]),
+                 "worker_peak_rss_mb": sorted(round(v / 2 ** 20) for v in rss.values())}
 
 def host_gots_of(img: dict, host_binds: list) -> frozenset:
     """vmaddrs of image img's words that link bound to host imports (host_binds hold absolute addresses)."""
@@ -1146,15 +1182,18 @@ def c_compile_cmd(u: str, extra: list | None = None) -> list[str]:
     lang = [CLANGXX, "-arch", "x86_64", "-x", "c++", "-std=c++17"] if u.endswith(".cc") else [CLANG, "-arch", "x86_64"]
     return lang + CHUNK_CFLAGS + PGO_FLAGS + ["-flto=thin"] * LTO + (extra or []) + ["-w", "-funwind-tables", "-c", u, "-o", u + ".o"]
 
+def host_command(out_dir: str, u: str, host_flags: list | None) -> list[str]:
+    """Use the production compiler and ABI flags for both preflight and full translation."""
+    return [CLANGXX, "-arch", "x86_64", "-std=c++17", "-nostdinc++", "-O1", "-Wall", "-Wextra",
+            "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unneeded-internal-declaration",
+            "-I", HERE, "-I", out_dir] + SAN_HOST_FLAGS + (host_flags or []) + ["-x", HOST_LANG, "-c", u, "-o", u + ".o"]
+
 def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flags: list | None = None,
                 unit_flags: dict | None = None) -> tuple[str, list]:
     """Compile image chunks (C or C++, cached, unwind tables so host exceptions cross them; unit_flags: extra flags per unit) and host.cpp (C++; no libc++ headers unless host_flags bring them) with at most BUILD_JOBS jobs; link. Returns ('' or the error, [(unit, secs, peak RSS)])."""
     cmds = [c_compile_cmd(u, (unit_flags or {}).get(u)) if u.endswith((".c", ".cc")) else
             [CLANGXX, "-arch", "x86_64", "-std=c++17", "-O2", "-w", "-funwind-tables", "-c", u, "-o", u + ".o"] if u.endswith("_eh.cpp") else
-            [CLANGXX, "-arch", "x86_64", "-std=c++17", "-nostdinc++", "-O1", "-Wall", "-Wextra",
-             "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-unneeded-internal-declaration",
-             "-I", HERE, "-I", out_dir] + SAN_HOST_FLAGS + (host_flags or [])
-            + ["-x", HOST_LANG, "-c", u, "-o", u + ".o"] for u in units]
+            host_command(out_dir, u, host_flags) for u in units]
     with concurrent.futures.ThreadPoolExecutor(BUILD_JOBS) as pool:
         results = list(pool.map(lambda c: cached_compile(c) if c[-3].endswith((".c", ".cc", "_eh.cpp")) else run_timed(c), cmds))
     stats = [(os.path.basename(c[-3]), r.secs, r.rss) for c, r in zip(cmds, results)]
@@ -1165,7 +1204,7 @@ def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flag
     r = run_timed(lk)                                                 # host_link_cmds.json: tools/relink_host.py redoes these two steps
     return ("linker exited %d: %s" % (r.returncode, r.stderr) if r.returncode else ""), stats + [("link", r.secs, r.rss)]
 
-BUILD_NAME = re.compile(r"(?:translated|gen|host_link_cmds\.json|compile_stats\.json|(?:host\.cpp|gd_disp\.c)(?:\.o)?|"
+BUILD_NAME = re.compile(r"(?:translated|gen|compatibility\.json|host_link_cmds\.json|compile_stats\.json|(?:host\.cpp|gd_disp\.c)(?:\.o)?|"
                         r"(?:bridge|layout|gdyld_gen|swift_gen)\.hpp|gd_flags_\d+\.h|image\d+(?:\.bin|_[\w]+\.c(?:c|pp)?(?:\.o)?))", re.I)
 
 def check_outputs(out_dir: str) -> None:
@@ -1191,7 +1230,7 @@ def link_host_file(out_dir: str, rel: str, target: str) -> None:
     os.symlink(target, dest)
 
 def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = None, ui_guard: bool = True,
-              extra_dylibs: list[str] | None = None) -> dict:
+              extra_dylibs: list[str] | None = None, *, host_only: bool = False, require_supported: bool = False) -> dict:
     """Load, link, lift and build one guest program (plus optional dlopen extra_dylibs) into a native x86-64 executable."""
     host_extra = host_extra or {}
     os.makedirs(out_dir, exist_ok=True)
@@ -1262,9 +1301,15 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     tlvs = [t for t in (tlv_info(img) for img in images) if t]
     units, unsupported, ninsn, nres, plans = [], [], 0, 0, []
     t_lift = time.time()
-    lifts, lstats = lift_images(images, out_dir, [host_gots_of(img, host_binds) for img in images])
-    report.append("lift: %.0f s, %s" % (time.time() - t_lift, lstats))
-    for img, li, (why, xd, xg, rets, keep, ocs, nol) in zip(images, lifts, abi_plan(images, lifts)):
+    lifts: list[dict] = []
+    if not host_only:
+        lifts, lstats = lift_images(images, out_dir, [host_gots_of(img, host_binds) for img in images])
+        report.append("lift: %.0f s, %s" % (time.time() - t_lift, lstats))
+        manifest = Path(out_dir) / "compatibility.json"
+        count = compatibility.record(manifest, images, lifts, lstats)
+        if require_supported and count:
+            raise ValueError(f"{count} unsupported instructions before compilation, see {manifest}")
+    for img, li, (why, xd, xg, rets, keep, ocs, nol) in zip(images, lifts, abi_plan(images, lifts) if lifts else []):
         units += li["units"]; ninsn += li["instructions"]; nres += li["resumable"]
         plans.append((li["units"], flag_plan(li["flags"], li["flag_readers_taken"], li["flag_extra"], host=li["flag_host"]), (not why, rets, xd, xg, keep, ocs)))
         report.append("register contract %s: %s; machine-outlined bodies: %s" % (os.path.basename(img["path"]), "full sync at every call (%s)" % why if why else
@@ -1319,7 +1364,12 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
         if n.startswith(("@loader_path/", "@executable_path/")):
             link_host_file(out_dir, n.split("/", 1)[1], p)
     t1 = time.time()
-    err, stats = compile_all(out_dir, units, link_flags, exe, (v8_host_flags(sdk, gen) if v8 else []) + [f for _e, fl, _r in ext_out for f in fl] or None, unit_flags)
+    host_flags = (v8_host_flags(sdk, gen) if v8 else []) + [f for _e, fl, _r in ext_out for f in fl]
+    if host_only:
+        check = run_timed(host_command(out_dir, units[-1], host_flags))
+        return {"images": files, "classes": classes, "report": report, "host_exit": check.returncode,
+                "diagnostics": check.stderr, "seconds": time.time() - t0}
+    err, stats = compile_all(out_dir, units, link_flags, exe, host_flags or None, unit_flags)
     json.dump(stats, open(os.path.join(out_dir, "compile_stats.json"), "w"))
     # Classify the complete diagnostics before trimming the report for callers.
     if reason := link_errors(err): raise LookupError("gdyld link: " + reason)
