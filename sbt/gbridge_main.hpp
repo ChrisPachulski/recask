@@ -50,9 +50,13 @@ extern "C" void gbridge_leaf(CPU* c, int k) {
    slot check: ENT is const, and the entry was cached past that check for this site's slot */
 __attribute__((noinline)) static void gd_msgsend_slow(CPU* c, go::MIc* ic, int sup, uint64_t s);
 extern "C" void gd_msgsend(CPU* c, go::MIc* ic, int sup, uint64_t s) {
-  if (__builtin_expect(sup == 0 && !gd_imp_slow, 1))
-    if (const go::MEnt* e = go::msg_guest(c, ic)) { e->f(c); return; }
-  gd_msgsend_slow(c, ic, sup, s);
+  /* A normal send's fallback has a constant sup, so the lookup need not preserve it. */
+  if (__builtin_expect(sup != 0, 0)) {
+    gd_msgsend_slow(c, ic, sup, s);
+    return;
+  }
+  if (__builtin_expect(!gd_imp_slow, 1) && go::msg_guest(c, ic)) return;
+  gd_msgsend_slow(c, ic, 0, s);
 }
 static void gd_msgsend_slow(CPU* c, go::MIc* ic, int sup, uint64_t s) {
   int k = (int)((s - GD_IMPORT_BASE) / GD_IMP_SLOT);

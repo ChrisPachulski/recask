@@ -75,6 +75,7 @@ NZCV_MODE = os.environ.get("GDYLD_NZCV", "nob")                        # flag_ne
 CHUNK_CXX = os.environ.get("GDYLD_CHUNK_LANG", "c++") == "c++"         # chunks as C++: resumable functions' try/catch wrappers sit beside their bodies
 CXX_HEADERS = ["stdint.h", "string.h", "math.h", "wmmintrin.h"]        # every header recompile's prelude includes: outside extern "C" in a C++ chunk
 INLINE_BODY = "static inline __attribute__((always_inline)) "          # a C++ chunk's resumable body: one copy, inside its only wrapper
+INLINE_EH_MAX_INSNS = 48                                              # limit duplication when inlining a resumable entry into its caller
 CHUNK_CFLAGS = ["-O2", "-fno-strict-aliasing", "-ffp-contract=off",   # guest memory is untyped: no TBAA; no fused multiply-add
                 "-fno-stack-protector",                               # host frames hold only spills; guest code keeps its own canaries
                 *os.environ.get("GDYLD_CHUNK_XFLAGS", "").split(),    # experiments only (empty in every bed)
@@ -530,8 +531,10 @@ def function_source(img: dict, k: int, lift: Any, entries: dict, cxx: bool, sc: 
         r = lift(insns, fset, "m%d_b_%x" % (k, start), rp, rejoin=frozenset(rp))
         b, arr = "m%d_b_%x" % (k, start), "m%d_rp_%x" % (k, start)
         tab = "const uint64_t %s[] = {%s};\n" % (arr, ", ".join("0x%xULL" % ((a + img["slide"]) & MASK64) for a in rp))
-        if cxx: return [start], INLINE_BODY + r[0] + "static " + tab + eh_wrappers_cxx(b, arr, len(rp), [(start, -1)]), \
-            len(insns), r[1], True, r[4] if len(r) > 4 else None, ""
+        if cxx:
+            entry_def = eh_wrappers_cxx(b, arr, len(rp), [(start, -1)])
+            if len(insns) <= INLINE_EH_MAX_INSNS: entry_def = "__attribute__((always_inline)) " + entry_def
+            return [start], INLINE_BODY + r[0] + "static " + tab + entry_def, len(insns), r[1], True, r[4] if len(r) > 4 else None, ""
         return [start], r[0] + tab, len(insns), r[1], True, r[4] if len(r) > 4 else None, eh_wrappers(k, b, arr, len(rp), [(start, -1)])
     if ents:
         r = lift(insns, fset, "m%d_b_%x" % (k, start), roots, rejoin=frozenset(rp))
