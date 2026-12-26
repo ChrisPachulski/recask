@@ -37,6 +37,9 @@ ELEM = {"add": ("{a}+{b}", "u"), "sub": ("{a}-{b}", "u"), "mul": ("(uint64_t){a}
         "smin": ("{sa}<{sb}?{a}:{b}", "u"), "smax": ("{sa}>{sb}?{a}:{b}", "u"),
         "umin": ("{a}<{b}?{a}:{b}", "u"), "umax": ("{a}>{b}?{a}:{b}", "u"),
         "uhadd": ("((uint64_t){a}+{b})>>1", "u"), "shadd": ("(uint64_t)(({sa}+{sb})>>1)", "u"),
+        "urhadd": ("((uint64_t){a}+{b}+1)>>1", "u"), "srhadd": ("({sa}+{sb}+1)>>1", "u"),
+        "uhsub": ("((int64_t){a}-{b})>>1", "u"), "shsub": ("({sa}-{sb})>>1", "u"),
+        "uaba": ("{d}+n_absdiff({a},{b})", "u"), "saba": ("{d}+n_absdiff({sa},{sb})", "u"),
         "ushl": ("n_ushl({a},{b})", "u"), "sshl": ("n_sshl({sa},{b})", "u"),
         "abs": ("{sa}<0?0-(uint64_t){a}:(uint64_t){a}", "u"), "neg": ("0-(uint64_t){a}", "u"),
         "cnt": ("__builtin_popcountll({a})", "u"), "clz": ("n_clz({a},{E})", "u"),
@@ -80,13 +83,21 @@ SCALAR = {"shl", "ushr", "sshr", "sli", "sri", "cmeq", "cmhi", "cmhs", "cmgt", "
           "frecps", "frsqrts", "sqdmulh", "sqrdmulh", "frintz", "srshr", "urshr", "srsra", "ursra"}  # scalar forms lift_scalar does not claim
 REG_ONLY = {"sqshl", "srshl", "urshl"}                                 # register-shift forms; the #imm forms differ
 AES_OP = {"aese": 0, "aesd": 1, "aesmc": 2, "aesimc": 3}
-LONG = {"ushll": "{x}<<{N}", "sshll": "{x}<<{N}", "shll": "{x}<<{N}", "uaddl": "{x}+{y}", "saddl": "{x}+{y}",
+ABS_LONG = ("uabdl", "sabdl", "uabal", "sabal")
+LONG = {**{op: ("{d}+" if op.endswith("al") else "") + "n_absdiff({x},{y})" for op in ABS_LONG},
+        "ushll": "{x}<<{N}", "sshll": "{x}<<{N}", "shll": "{x}<<{N}", "uaddl": "{x}+{y}", "saddl": "{x}+{y}",
         "usubl": "{x}-{y}", "ssubl": "{x}-{y}", "uaddw": "{w}+{y}", "saddw": "{w}+{y}", "usubw": "{w}-{y}",
         "ssubw": "{w}-{y}", "umull": "{x}*{y}", "smull": "{x}*{y}", "umlal": "{d}+{x}*{y}", "smlal": "{d}+{x}*{y}",
         "umlsl": "{d}-{x}*{y}", "smlsl": "{d}-{x}*{y}"}
 NARROW = {"xtn": ("{x}", "u"), "shrn": ("{x}>>{N}", "u"), "rshrn": ("((uint64_t){x}+(1ULL<<({N}-1)))>>{N}", "u"),
           "fcvtn": ("n_f64to32({f})", "f"), "sqxtn": ("n_sats({sx},{H})", "u"), "uqxtn": ("n_satu({x},{H})", "u"),
           "sqxtun": ("n_satu({sx},{H})", "u"), "sqshrn": ("n_sats({sx}>>{N},{H})", "u"), "uqshrn": ("n_satu({x}>>{N},{H})", "u"),
+          "sqshrun": ("n_satu({sx}>>{N},{H})", "u"),
+          "sqrshrun": ("n_satu(((__int128){sx}+(1LL<<({N}-1)))>>{N},{H})", "u"),
+          "sqrshrn": ("n_sats(((__int128){sx}+(1LL<<({N}-1)))>>{N},{H})", "u"),
+          "uqrshrn": ("n_satu(((__int128){x}+(1LL<<({N}-1)))>>{N},{H})", "u"),
+          "raddhn": ("((uint64_t){x}+{y}+(1ULL<<({H}-1)))>>{H}", "u"),
+          "rsubhn": ("((uint64_t){x}-{y}+(1ULL<<({H}-1)))>>{H}", "u"),
           "addhn": ("({x}+{y})>>{H}", "u"), "subhn": ("({x}-{y})>>{H}", "u")}
 ADDLP = {"uaddlp": ("u", False), "saddlp": ("s", False), "uadalp": ("u", True), "sadalp": ("s", True)}
 FREDUCE = {"fmaxnmv": "fmaxnm", "fminnmv": "fminnm", "fmaxv": "fmax", "fminv": "fmin"}
@@ -190,6 +201,7 @@ static inline N_CRYPTO V128 n_pmull64(uint64_t a,uint64_t b){__m128i x=_mm_clmul
   _mm_cvtsi64_si128((long long)b),0); V128 r; memcpy(&r,&x,16); return r;}
 static inline float n_h2fq(uint64_t h){float f=n_h2f(h); return f!=f?n_flt32(n_bits32(f)|0x400000u):f;}
 static inline uint64_t n_sats(__int128 v,int e){__int128 hi=((__int128)1<<(e-1))-1, lo=-hi-1; return (uint64_t)(v>hi?hi:v<lo?lo:v);}
+static inline uint64_t n_absdiff(int64_t a,int64_t b){return a>b?a-b:b-a;}
 static inline uint64_t n_satu(__int128 v,int e){__int128 hi=((__int128)1<<e)-1; return (uint64_t)(v>hi?hi:v<0?0:v);}
 static inline uint64_t n_sqshl(int64_t a,uint64_t b,int e){int s=(int8_t)(uint8_t)b; if(s<0) return (uint64_t)(a>>(-s>63?63:-s));
   if(a==0) return 0; if(s>=e) return n_sats(a<0?-((__int128)1<<100):((__int128)1<<100),e); return n_sats((__int128)((unsigned __int128)(__int128)a<<s),e);}
@@ -355,13 +367,14 @@ def lift_long(ins: object, m: str, ops: list) -> str:
     b, imm = third_op(ins, ops, 2)
     ed, n = d[2], d[3]
     es, off, t = ed // 2, (n if base != m else 0), ("s" if base[0] == "s" and base != "shll" else "u")
+    cast = "" if base in ABS_LONG else "(uint64_t)"
     body = []
     for j in range(n):
-        x = "(uint64_t)%s" % el("_a", es, off + j, t)
-        y = "(uint64_t)%s" % el("_b", es, b[4] if b[4] >= 0 else off + j, t) if b else "0"
+        x = cast + el("_a", es, off + j, t)
+        y = cast + el("_b", es, b[4] if b[4] >= 0 else off + j, t) if b else "0"
         body.append("_r.u%d[%d]=%s;" % (ed, j, LONG[base].format(x=x, y=y, w="(uint64_t)" + el("_a", ed, j, "u"), N=imm,
                                                                  d="(uint64_t)" + el("_d", ed, j, "u"))))
-    if es in HUT and ed == 2 * es:                                     # whole vectors: widen a half, then wrapping unsigned lanes
+    if base not in ABS_LONG and es in HUT and ed == 2 * es:            # whole vectors: widen a half, then wrapping unsigned lanes
         half = lambda v, lane: "__builtin_shufflevector(%s, %s, %s)" % (v, v, ",".join(str(lane if lane >= 0 else off + j) for j in range(n)))
         src = lambda r: "(%s)_%s.%s" % (VST[es], r, VU[es]) if t == "s" else "_%s.%s" % (r, VU[es])
         wide = lambda r, lane: "((%s)__builtin_convertvector(%s, %s))" % (VUT[ed], half(src(r), lane), VST[ed] if t == "s" else VUT[ed])

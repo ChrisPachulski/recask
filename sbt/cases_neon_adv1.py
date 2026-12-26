@@ -232,4 +232,23 @@ CRASH = [
     case("fcvtn2 8h (fp16)", "fcvtn2 v0.8h, v1.4s", {0: GARB, 1: w4(ONE, 0, 0, 0)}),
 ]
 
-CASES = FP + INT + LANE + MEM + FLAGS + MORE + CRASH
+EDGE = {0: GARB, 1: w4(0xffffffff, 0x80000000, 0x7fffffff, 0x80ff017f),
+        2: w4(0xfffffffe, 0x7fffffff, 0x80000000, 0xff010080)}
+HALVING = [case(f"{op} {v} overlap", f"{op} v1.{v}, v1.{v}, v2.{v}", EDGE)
+           for op in ("urhadd", "srhadd", "uhsub", "shsub", "uaba", "saba")
+           for v in ("8b", "16b", "4h", "8h", "2s", "4s")]
+WIDTHS = [("8b", "16b", "8h", 8), ("4h", "8h", "4s", 16), ("2s", "4s", "2d", 32)]
+ABS_LONG = [case(f"{op}{suffix} {v}", f"{op}{suffix} v2.{wide}, v1.{v}, v2.{v}", EDGE)
+            for op in ("uabdl", "sabdl", "uabal", "sabal") for low, high, wide, bits in WIDTHS
+            for suffix, v in (("", low), ("2", high))]
+SAT_SHIFT = [case(f"{op}{suffix} {v} #{shift}", f"{op}{suffix} v1.{v}, v1.{wide}, #{shift}", EDGE)
+             for op in ("sqshrun", "sqrshrun", "sqrshrn", "uqrshrn") for low, high, wide, bits in WIDTHS
+             for suffix, v in (("", low), ("2", high)) for shift in (1, 6, bits)]
+ROUND_HIGH = [case(f"{op}{suffix} {v}", f"{op}{suffix} v1.{v}, v1.{wide}, v2.{wide}", EDGE)
+              for op in ("raddhn", "rsubhn") for low, high, wide, bits in WIDTHS
+              for suffix, v in (("", low), ("2", high))]
+
+SAT_LIMITS = [case(f"{op} carry", f"{op} v0.2s, v1.2d, #32", {0: GARB, 1: (0xffffffffffffffff, 0x7fffffffffffffff)})
+              for op in ("sqrshrn", "sqrshrun", "uqrshrn")]
+
+CASES = FP + INT + LANE + MEM + FLAGS + MORE + CRASH + HALVING + ABS_LONG + SAT_SHIFT + ROUND_HIGH + SAT_LIMITS
