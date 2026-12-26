@@ -1,8 +1,7 @@
 /* Register contract, pass-through shapes: _OUTLINED_FUNCTION_0 hands back x2 past its results and its caller passes it on to _OUTLINED_FUNCTION_1;
    _OUTLINED_FUNCTION_2 leaves x9, which no call passes, alone and its caller passes the x9 it set before the call on to _OUTLINED_FUNCTION_3.
    Calls and returns must store every dirty caller-saved register, the next call reads them from the CPU struct.
-   This copy names the helpers as the machine outliner names its bodies (_OUTLINED_FUNCTION_<n>), the only
-   functions compiled code gives such a convention; abi_fwd keeps the hand-written names (a LIMIT). */
+   This variant uses machine-outlined names. Both it and abi_fwd must match the native reference. */
 #include <stdio.h>
 #ifdef __aarch64__
 long call_set2(long);

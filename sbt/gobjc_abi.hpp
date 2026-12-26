@@ -372,7 +372,20 @@ static void to_native(const GT& t, const void* d) {
    a segment's first frame returns to GD_SENTINEL (no marker), so a host caller always gets an autoreleased object. */
 static __thread uint64_t tls_handoff;
 enum : uint32_t { ARC_MARKER = 0xaa1d03fdu };                 /* mov x29, x29 */
-static bool arc_marker(uint64_t lr) { return in_guest(lr) && *(const uint32_t*)(uintptr_t)lr == ARC_MARKER; }
+static bool arc_marker(uint64_t lr) {
+  if (!in_guest(lr)) return false;
+  uint32_t ins = *(const uint32_t*)(uintptr_t)lr;
+  if (ins == ARC_MARKER) return true;
+#ifdef GD_CLAIM_STUBS
+  /* A direct BL to objc_claimAutoreleasedReturnValue also claims +1, without a preceding marker. */
+  if ((ins >> 26) == 0x25) {
+    int64_t displacement = (int64_t)(int32_t)(ins << 6) >> 4;
+    static const uint64_t targets[] = GD_CLAIM_STUBS;
+    for (uint64_t target : targets) if (target && lr + displacement == target) return true;
+  }
+#endif
+  return false;
+}
 
 /* ---- host -> guest: typed closures (methods, block invokes) ---- */
 struct Clo { Sig* s; uint64_t g; void* code; };

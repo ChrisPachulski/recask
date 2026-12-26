@@ -1,5 +1,4 @@
-// setjmp called through a pointer: its return site is no resume point (gdyld resume_points takes bl to a setjmp stub),
-// so the frame that called it may be split and a longjmp back finds its registers where the capture left them (LIMIT).
+// A volatile setjmp function pointer requires the indirect continuation and its saved registers on longjmp.
 #include <setjmp.h>
 #include <stdio.h>
 

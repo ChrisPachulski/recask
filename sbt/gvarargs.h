@@ -91,6 +91,13 @@ static int gvasprintf(char**ret,const char*f,const uint64_t*va){
   return (int)n;
 }
 
+static int gwide_star(const wchar_t**pf,const uint64_t*va,unsigned*next){
+  const wchar_t*q=*pf; unsigned pos=0;
+  while(*q>=L'0'&&*q<=L'9') pos=pos*10+(unsigned)(*q++-L'0');
+  if(*q==L'$'&&pos){ *pf=q+1; return (int)va[pos-1]; }
+  return (int)va[(*next)++];
+}
+
 /* swprintf family: the same walk over a wide format; each conversion is one host swprintf into the growing buffer */
 static int gswfmt(wchar_t*out,size_t cap,const wchar_t*f,const uint64_t*va){
   size_t n=0,wcap=256; unsigned next=0; wchar_t*b=(wchar_t*)malloc(wcap*sizeof(wchar_t));
@@ -103,9 +110,13 @@ static int gswfmt(wchar_t*out,size_t cap,const wchar_t*f,const uint64_t*va){
     if(*q==L'$'&&q>f&&pos) f=q+1; else pos=0;
     spec[o++]=L'%';
     while(*f&&wcschr(L"-+ #0'",*f)&&o<8) spec[o++]=*f++;
-    if(*f==L'*'){ f++; o+=(size_t)swprintf(spec+o,24,L"%d",(int)va[next++]); }
+    if(*f==L'*'){ f++; o+=(size_t)swprintf(spec+o,24,L"%d",gwide_star(&f,va,&next)); }
     else while(*f>=L'0'&&*f<=L'9'&&o<32) spec[o++]=*f++;
-    if(*f==L'.'){ spec[o++]=*f++; if(*f==L'*'){ f++; o+=(size_t)swprintf(spec+o,24,L"%d",(int)va[next++]); } else while(*f>=L'0'&&*f<=L'9'&&o<64) spec[o++]=*f++; }
+    if(*f==L'.'){
+      f++;
+      if(*f==L'*'){ f++; int p=gwide_star(&f,va,&next); if(p>=0) o+=(size_t)swprintf(spec+o,24,L".%d",p); }
+      else { spec[o++]=L'.'; while(*f>=L'0'&&*f<=L'9'&&o<64) spec[o++]=*f++; }
+    }
     while(*f&&wcschr(L"hlLqjzt",*f)&&nl<3){ longs+=*f==L'l'; shorts+=*f==L'h'; if(*f!=L'L') spec[o++]=*f; f++; nl++; }   /* L: guest long double is a double */
     wchar_t cv=*f;
     if(!cv) die("swprintf: truncated spec",(uint64_t)(uintptr_t)s);
@@ -135,7 +146,8 @@ static int gswfmt(wchar_t*out,size_t cap,const wchar_t*f,const uint64_t*va){
   return r;
 }
 
-static int gscan(const char*s,FILE*fp,const char*f,const uint64_t*va){   /* scanf family: every argument is a pointer slot */
+static int gscan(const char*s,FILE*fp,const char*f,const uint64_t*args){   /* scanf family: every argument is a pointer slot */
+  uint64_t va[GSCAN_MAX]={0};
   size_t L=strlen(f), o=0; int na=0, r; char*fx=(char*)malloc(L+1);
   if(!fx) die("scanf: out of memory",(uint64_t)L);
   while(*f){
@@ -143,8 +155,17 @@ static int gscan(const char*s,FILE*fp,const char*f,const uint64_t*va){   /* scan
     if(*f!='%'){ fx[o++]=*f++; continue; }
     fx[o++]=*f++;
     if(*f=='%'){ fx[o++]=*f++; continue; }
+    const char*q=f; unsigned pos=0;
+    while(*q>='0'&&*q<='9'){
+      if(pos<=GSCAN_MAX) pos=pos*10+(unsigned)(*q-'0');
+      q++;
+    }
+    if(*q=='$'){
+      if(!pos||pos>GSCAN_MAX) die("scanf: invalid argument position",pos);
+      while(f<=q) fx[o++]=*f++;
+    } else pos=0;
     if(*f=='*'){ sup=1; fx[o++]=*f++; }
-    while((*f>='0'&&*f<='9')||*f=='$') fx[o++]=*f++;
+    while(*f>='0'&&*f<='9') fx[o++]=*f++;
     while(*f&&strchr("hlLqjzt",*f)){ fx[o++]=(*f=='L')?'l':*f; f++; }   /* %Lf stores an 8-byte double on the guest */
     if(!*f) break;
     if(*f=='['){
@@ -154,10 +175,13 @@ static int gscan(const char*s,FILE*fp,const char*f,const uint64_t*va){   /* scan
       while(*f&&*f!=']') fx[o++]=*f++;
       if(*f) fx[o++]=*f++;
     } else fx[o++]=*f++;
-    if(!sup) na++;
+    if(!sup){
+      unsigned slot=pos?pos-1:(unsigned)na++;
+      if(slot>=GSCAN_MAX) die("scanf: too many conversions",slot+1);
+      va[slot]=args[slot];
+    }
   }
   fx[o]=0;
-  if(na>GSCAN_MAX) die("scanf: too many conversions",(uint64_t)na);
 #define GS8(i) (void*)(uintptr_t)va[i],(void*)(uintptr_t)va[i+1],(void*)(uintptr_t)va[i+2],(void*)(uintptr_t)va[i+3],\
                (void*)(uintptr_t)va[i+4],(void*)(uintptr_t)va[i+5],(void*)(uintptr_t)va[i+6],(void*)(uintptr_t)va[i+7]
   r=fp?fscanf(fp,fx,GS8(0),GS8(8),GS8(16),GS8(24)):sscanf(s,fx,GS8(0),GS8(8),GS8(16),GS8(24));

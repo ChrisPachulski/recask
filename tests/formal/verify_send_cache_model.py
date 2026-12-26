@@ -34,11 +34,10 @@ def successors(st: tuple, pre_flush: bool, seqlock: bool, check_imp: bool) -> li
                                 (rt_imp, rt_sig, ep2, ic, "mutating", mut_cnt, ni, ns,
                                  fill_pc, fill_ep, fill_imp, fill_sig, fast_pc, fast_e, fast_imp, seen)))
         # Host-side IMP change (no epoch bump; must be caught by gd_msglookup)
-        if not check_imp:
-            other = "imp2" if rt_imp == "imp1" else "imp1"
-            out.append(("HostMutImp(%s)" % other,
-                        (other, rt_sig, m_ep, ic, mut_pc, mut_cnt + 1, mut_ni, mut_ns,
-                         fill_pc, fill_ep, fill_imp, fill_sig, fast_pc, fast_e, fast_imp, seen)))
+        other = "imp2" if rt_imp == "imp1" else "imp1"
+        out.append(("HostMutImp(%s)" % other,
+                    (other, rt_sig, m_ep, ic, mut_pc, mut_cnt + 1, mut_ni, mut_ns,
+                     fill_pc, fill_ep, fill_imp, fill_sig, fast_pc, fast_e, fast_imp, seen)))
     elif mut_pc == "mutating":
         out.append(("MutApply",
                     (mut_ni, mut_ns, m_ep, ic, "postflush", mut_cnt, mut_ni, mut_ns,

@@ -12,6 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
 PUBLIC_BEDS = [
     ("static", ["tools/check_static.py"]),
+    ("stabilization", ["tests/stabilization/run_checks.py"]),
     ("microtest_forms", ["sbt/microtest.py", "cases_m3a2_forms"]),                    # case sets split ~1526/1367/971/700
     ("microtest_core", ["sbt/microtest.py", "cases_scalar", "cases_neon", "cases_scalar_adv1", "cases_neon_adv1", "cases_neon_adv2"]),
     ("microtest_m45", ["sbt/microtest.py", "cases_m4a", "cases_m5a_fuse", "cases_m5a_adv1"]),
@@ -47,7 +48,7 @@ PUBLIC_BEDS = [
     ("m4a_ix", ["tests/m4a_adv/run_ix.py"]),
     ("m4a_ui2", ["tests/m4a_adv/run_ui2.py"]),
 ]
-FAST_BEDS = {"static", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
+FAST_BEDS = {"static", "stabilization", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
              "fuzz_lift", "formal_z3", "formal_send_cache", "mutate_lifter", "guestrt_layout",
              "m3a2_cf", "m6c_flags", "fp16", "abi", "check_ab_exit", "bundle_portable"}   # fast inner loop (~1 min)
 ASAN_BEDS = {"adv", "cxx", "cxx_adv", "objc", "objc_adv", "swift", "swift_adv", "m5b_cb", "m5b_dl",
@@ -64,11 +65,20 @@ SUMMARY = re.compile(r"^gate:|summary|RESULT|ALL PASS|ALL \d+|failed|byte-identi
 ###############
 def options(argv: list[str]) -> tuple[int, str, list[str], bool, bool]:
     """(jobs, log dir, selected bed names, fast preset, asan preset) from the command line."""
-    jobs = next((int(a.split("=", 1)[1]) for a in argv if a.startswith("--jobs=")), 4)
+    for arg in argv:
+        if arg.startswith("--") and arg not in ("--fast", "--asan") and not arg.startswith(("--jobs=", "--log=")):
+            raise SystemExit("unknown option: " + arg)
+    try: jobs = next((int(a.split("=", 1)[1]) for a in argv if a.startswith("--jobs=")), 4)
+    except ValueError: raise SystemExit("--jobs must be a positive integer") from None
+    if jobs < 1: raise SystemExit("--jobs must be a positive integer")
     log = next((a.split("=", 1)[1]) for a in argv if a.startswith("--log=")) if any(a.startswith("--log=") for a in argv) else os.path.join(ROOT, "tests", "beds_logs")
     fast = "--fast" in argv
     asan = "--asan" in argv
-    return jobs, log, [a for a in argv if not a.startswith("--")], fast, asan
+    if fast and asan: raise SystemExit("choose one preset: --fast or --asan")
+    pick = [a for a in argv if not a.startswith("--")]
+    unknown = set(pick) - {name for name, _ in BEDS + GPU_BEDS}
+    if unknown: raise SystemExit("unknown beds: " + ", ".join(sorted(unknown)))
+    return jobs, log, pick, fast, asan
 
 def run_env(asan: bool) -> dict[str, str]:
     """Child process environment (enables ASan with handle_sigbus=0 when asan is set)."""
@@ -105,11 +115,12 @@ def run_all(beds: list, gpu: list, jobs: int, log: str, env: dict[str, str]) -> 
 # run
 ###############
 JOBS, LOG, PICK, FAST, ASAN = options(sys.argv[1:])
-os.makedirs(LOG, exist_ok=True)
 ENV = run_env(ASAN)
 PRESET = FAST_BEDS if FAST else ASAN_BEDS if ASAN else None
 CPU_SEL = [b for b in BEDS if (not PICK and (PRESET is None or b[0] in PRESET)) or b[0] in PICK]
 GPU_SEL = [] if PRESET is not None and not PICK else [b for b in GPU_BEDS if not PICK or b[0] in PICK]
+if not CPU_SEL and not GPU_SEL: raise SystemExit("no beds selected")
+os.makedirs(LOG, exist_ok=True)
 T0 = time.time()
 RESULTS = run_all(CPU_SEL, GPU_SEL, JOBS, LOG, ENV)
 for _n, _rc, _s in RESULTS: print("%-18s exit %d %5.0f s | %s" % (_n, _rc, _s, summary_line(_n, LOG)))

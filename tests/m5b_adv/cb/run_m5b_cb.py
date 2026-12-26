@@ -17,7 +17,6 @@ SDK = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=Tru
 CC = ["clang", "-isysroot", SDK, "-mmacosx-version-min=13", "-O1", "-w", "-fobjc-arc", "-framework", "Foundation"]
 CXX = ["-std=c++17", "-nostdinc++", "-isystem", os.path.join(SDK, "usr", "include", "c++", "v1"), "-lc++"]
 EXTRA = {"c4_coretext": ["-framework", "CoreText"]}
-KNOWN: dict[str, str] = {}
 ARGV_CASES = {"c3_exc": [["uncaught"]], "c5_fts": [["nocmp"]], "c6_exit_flush": [["fopen"], ["funopen"]]}
 RUN_TIMEOUT = 120                                              # seconds per run
 SRCS = sorted(glob.glob(os.path.join(HERE, "c*.m")) + glob.glob(os.path.join(HERE, "c*.mm")))
@@ -48,7 +47,11 @@ def run_exe(argv: list[str]) -> tuple[int, str, str]:
 def compare(native: str, translated: str, extra: list[str]) -> str:
     """One verdict for one argument list."""
     oracle = [run_exe([native] + extra) for _ in range(3)]
-    if len({(r[0], r[1]) for r in oracle}) != 1: return "UNSTABLE-ORACLE %s" % [(r[0], r[1][-200:]) for r in oracle]
+    if len({(r[0], r[1]) for r in oracle}) != 1: return "UNSTABLE-ORACLE %s" % [(r[0], r[1][-200:], r[2][-500:]) for r in oracle]
+    if os.path.basename(native) == "c1_cfuncs":
+        rc, out, err = oracle[0]
+        if rc or "dispatch finalizer 31, specific destructors 11\n" not in out or not out.endswith("run loop source: schedule 1 perform 3 cancel 1\n"):
+            return "ORACLE-FAIL exit %d %s %s" % (rc, out[-400:], err[-500:])
     got = run_exe([translated] + extra)
     if gate.same(got, oracle[0]): return "MATCH (exit %d, %d lines)" % (got[0], len(got[1].splitlines()))
     diff = "".join(difflib.unified_diff(oracle[0][1].splitlines(True), got[1].splitlines(True), "native", "translated", n=0))
@@ -75,4 +78,4 @@ for n in NAMES:
     v = verdict(n)
     print("== %s (%.0f s): %s" % (n, time.time() - t, "\n".join("[%s] " % c[len(n) + 1:] * (c != n) + r for c, r in v)), flush=True)
     VERDICTS += v
-gate.finish(VERDICTS, KNOWN)
+gate.finish(VERDICTS)

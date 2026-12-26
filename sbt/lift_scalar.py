@@ -42,8 +42,14 @@ MNEMONICS: set = ({"brk", "ccmp", "ccmn", "ngc", "ngcs", "smnegl", "umnegl", "fm
                   | {"casp" + o for o in ORDERS} | {b + s for b in ("ldar", "ldapr", "stlr", "ldapur", "stlur") for s in SIZES} | EXCL)
 SIGN = {16: "0x8000u", 32: "0x80000000u", 64: "0x8000000000000000ULL"}
 C_HELPERS = r"""
-static __thread uint64_t s_xa __attribute__((unused)) = ~0ULL;   /* exclusive monitor: address and value of the last exclusive load */
-static __thread unsigned __int128 s_xv __attribute__((unused));
+#ifdef GD_CHUNK
+extern __thread uint64_t s_xa;
+extern __thread unsigned __int128 s_xv;
+#else
+/* gd_disp.c owns the thread's reservation. Standalone snippets supply their own definition. */
+__thread uint64_t s_xa = ~0ULL;
+__thread unsigned __int128 s_xv;
+#endif
 #define S_GEN(N,T,F,SG,EXPM,QB,FMA,SQRT,RND,FLR,CEIL) \
 static inline F s_tf##N(T u){F f;memcpy(&f,&u,sizeof f);return f;} \
 static inline T s_fu##N(F f){T u;memcpy(&u,&f,sizeof u);return u;} \

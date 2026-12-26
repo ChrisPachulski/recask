@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       run_asan:
-        description: "Run the 13-bed --asan host-runtime suite"
+        description: "Run the 14-bed --asan host-runtime suite"
         type: boolean
         default: true
 
@@ -48,8 +48,10 @@ jobs:
         id: cache-guestrt
         uses: actions/cache@v4
         with:
-          path: guestrt/lib
-          key: guestrt-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
+          path: |
+            guestrt/lib
+            guestrt/out/include
+          key: guestrt-v2-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
 
       - name: Build guest C++ runtime
         if: steps.cache-guestrt.outputs.cache-hit != 'true'
@@ -58,13 +60,13 @@ jobs:
       - name: Static gate (ruff, mypy, import DAG, invariants)
         run: sbtenv/bin/python tools/check_static.py
 
-      - name: Fast inner loop (microtests, fuzzer, Z3, TLA+, mutation, layout, ABI)
+      - name: Fast inner loop (microtests, fuzzer, Z3, send-cache model, mutation, layout, ABI)
         run: sbtenv/bin/python tools/run_beds.py --fast --jobs=4
 
       - name: UBSan on lifted microtests and fuzzer
         env:
           GDYLD_SANITIZE: ubsan
-        run: sbtenv/bin/python tools/run_beds.py --jobs=4 microtest_forms microtest_core microtest_m45 microtest_m67 fuzz_lift
+        run: sbtenv/bin/python tools/run_beds.py --jobs=4 microtest_forms microtest_core microtest_m45 microtest_m67 fp16 fuzz_lift
 
       - name: TSan on ObjC send cache
         env:
@@ -80,7 +82,7 @@ jobs:
           if-no-files-found: ignore
 
   asan:
-    name: ASan Host-Runtime Suite (13 beds)
+    name: ASan Host-Runtime Suite (14 beds)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_asan)
     runs-on: macos-15-intel
     timeout-minutes: 90
@@ -109,14 +111,16 @@ jobs:
         id: cache-guestrt
         uses: actions/cache@v4
         with:
-          path: guestrt/lib
-          key: guestrt-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
+          path: |
+            guestrt/lib
+            guestrt/out/include
+          key: guestrt-v2-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
 
       - name: Build guest C++ runtime
         if: steps.cache-guestrt.outputs.cache-hit != 'true'
         run: guestrt/build.sh
 
-      - name: Run 13-bed --asan preset
+      - name: Run 14-bed --asan preset
         run: sbtenv/bin/python tools/run_beds.py --asan --jobs=4
 
       - name: Upload bed logs on failure

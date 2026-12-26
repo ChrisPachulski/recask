@@ -3,8 +3,7 @@
    same with x9 (a register outside the contract that _OUTLINED_FUNCTION_3 reads at entry); _loop9 sets x9, then calls _OUTLINED_FUNCTION_4 twice, which sets it
    on its first call only, then calls _OUTLINED_FUNCTION_3. Past each join the local is dirty on one path and stale on the other, where the CPU
    struct holds the callee's value: the store at the next call must not write the stale local over it.
-   This copy names the helpers as the machine outliner names its bodies (_OUTLINED_FUNCTION_<n>), the only
-   functions compiled code gives such a convention; abi_join keeps the hand-written names (a LIMIT). */
+   This variant uses machine-outlined names. Both it and abi_join must match the native reference. */
 #include <stdio.h>
 #ifdef __aarch64__
 long join2(long);

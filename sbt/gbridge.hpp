@@ -33,6 +33,7 @@
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <fts.h>
+#include <CommonCrypto/CommonDigest.h>
 
 typedef void (*gfn)(CPU*);
 #if __OBJC__
@@ -69,7 +70,7 @@ extern "C" void unsupported(CPU* c, uint64_t a) { (void)c; die("unsupported inst
 struct Ent { void (*call)(CPU*, int); uint64_t data; void* hostfn; const char* name; int kind; const void* addr; const char* lib; };
 enum { EK_FN, EK_DATA, EK_DYN, EK_SPECIAL, EK_QUAL, EK_QDATA };
 struct Img { uint64_t lo, size, slide; const char* file; gfn (*lookup)(uint64_t); const char* path;
-             uint64_t ehf, ehf_len, cu, cu_len; };                   /* guest __eh_frame / __unwind_info */
+             uint64_t ehf, ehf_len, cu, cu_len; unsigned char digest[CC_SHA256_DIGEST_LENGTH]; };
 struct HBind { uint64_t addr; int k; int64_t addend; int weak; };
 struct TlvImg { uint64_t start, init, size, align; };
 struct GExp { int img; const char* name; uint64_t addr; };    /* guest export, C name (no leading underscore) */

@@ -8,7 +8,7 @@ NEON popcount, and float conversions. Run bare: python sbt/microtest.py"""
 # imports and constants
 ###############
 from __future__ import annotations
-import concurrent.futures, importlib, os, re, struct, subprocess, sys, tempfile
+import concurrent.futures, importlib, os, re, signal, struct, subprocess, sys, tempfile
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UcError, UC_PROT_ALL
 from unicorn.arm64_const import (UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_X29, UC_ARM64_REG_X30,
@@ -16,6 +16,7 @@ from unicorn.arm64_const import (UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import recompile as R
 import gdyld
+from gate import diff_case
 
 GUEST_BASE = 0x200000000
 CFLAGS = gdyld.CHUNK_CFLAGS + ["-DGD_FLAGS_ALL=0", "-DGDF_RET_%x=1" % GUEST_BASE]   # production flags; the harness reads NZCV after the return
@@ -231,23 +232,6 @@ def run_native_batch(srcs: list[str], inputs: list[tuple[dict, bytes, dict]]) ->
         out.append((xs, sp, flags, v, chunk[STATE_BYTES:]))
     return out
 
-def diff_case(case: dict, ora: tuple | None, nat: tuple) -> tuple[bool, str]:
-    """Compare one case's oracle and native states; return (passed, report line)."""
-    if ora is None:                                                    # the translation was never compared: a failure, not a skip
-        return False, "  %-26s FAIL (oracle faulted, translation not checked)" % case["name"]
-    oxs, osp, ofl, ov, omem = ora
-    spec = case.get("mem_spec", b"")                                   # memory from the ARM ARM where the oracle is known wrong
-    omem = spec + omem[len(spec):]
-    nxs, nsp, nfl, nv, nmem = nat
-    diffs = [("x%d" % i, hex(oxs[i]), hex(nxs[i])) for i in range(31) if oxs[i] != nxs[i]]
-    if osp != nsp: diffs.append(("sp", hex(osp), hex(nsp)))
-    if case.get("flags") and ofl != nfl: diffs.append(("NZCV", str(ofl), str(nfl)))
-    if case.get("v"):
-        for i in range(32):
-            if ov[i] != nv[i]: diffs.append(("q%d" % i, str(ov[i]), str(nv[i])))
-    if case.get("mem") is not None and omem != nmem[:0x1000]: diffs.append(("mem", "differs", ""))
-    return not diffs, "  %-26s %s" % (case["name"], "OK" if not diffs else "FAIL " + str(diffs))
-
 def one(case: dict) -> tuple[bool, str]:
     """(passed, report line) of one case, compiled and run standalone."""
     src, raw = lift_snippet(case["asm"])
@@ -255,7 +239,11 @@ def one(case: dict) -> tuple[bool, str]:
     ora = run_oracle(raw, regs, case.get("mem", b""), case.get("vregs", {}))
     if ora is None:
         return False, "  %-26s FAIL (oracle faulted, translation not checked)" % case["name"]
-    nat = run_native(src, regs, case.get("mem", b""), case.get("vregs", {}))
+    try:
+        nat = run_native(src, regs, case.get("mem", b""), case.get("vregs", {}))
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != -signal.SIGFPE or os.path.basename(exc.cmd[0]) != "m": raise
+        return False, "  %s FAIL translated SIGFPE" % case["name"]
     return diff_case(case, ora, nat)
 
 def run_batch(cases: list[dict]) -> list[tuple[bool, str]]:
@@ -321,5 +309,6 @@ results = []
 for batch_out in concurrent.futures.ThreadPoolExecutor(JOBS).map(run_batch, BATCHES):   # in case order
     for ok, line in batch_out:
         print(line); results.append(ok)
-assert all(results), "microtest FAILED: %d/%d passed" % (sum(results), len(results))
+if not all(results) or len(results) != len(ALL_CASES):
+    raise SystemExit("microtest FAILED: %d/%d passed" % (sum(results), len(ALL_CASES)))
 print("ALL %d microtests pass" % len(results))

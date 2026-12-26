@@ -24,9 +24,10 @@ int dep_val(int x) { return dep_inited * 100 + x; }
 
 PLUG_SRC = r"""
 #include <stdio.h>
+#include <unistd.h>
 extern int dep_val(int x);
 static int plug_inited = 0;
-__attribute__((constructor)) static void plug_ctor(void) { plug_inited = 1; printf("plug_ctor\n"); fflush(stdout); }
+__attribute__((constructor)) static void plug_ctor(void) { usleep(100000); plug_inited++; printf("plug_ctor\n"); fflush(stdout); }
 int plug_run(int x) { return dep_val(x) + plug_inited * 10; }
 """
 
@@ -34,8 +35,18 @@ DEMO_SRC = r"""
 #include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+
+static const char* plugin = "@executable_path/../PlugIns/libplug.dylib";
+static void* open_plugin(void* unused) {
+  (void)unused;
+  void* handle = dlopen(plugin, RTLD_NOW | RTLD_LOCAL);
+  if (!handle) return NULL;
+  int (*f)(int) = (int (*)(int))dlsym(handle, "plug_run");
+  return f && f(7) == 117 ? handle : NULL;
+}
 
 static double fp16_check(int n) {
 #if defined(__aarch64__)
@@ -58,11 +69,21 @@ int main(void) {
   const char* s = p;
   while (s > buf && s[-1] != '/') s--;
   printf("bundle=%.*s\n", (int)(p + 4 - s), s); fflush(stdout);
-  void* h = dlopen("@executable_path/../PlugIns/libplug.dylib", RTLD_NOW);
+  if (dlsym(RTLD_DEFAULT, "plug_run")) return 6;
+  if (dlopen(plugin, RTLD_NOW | RTLD_NOLOAD)) return 7;
+  pthread_t thread;
+  void* other = NULL;
+  if (pthread_create(&thread, NULL, open_plugin, NULL)) return 11;
+  void* h = open_plugin(NULL);
+  if (pthread_join(thread, &other) || !other || other != h) return 12;
   if (!h) { printf("dlopen failed: %s\n", dlerror()); return 4; }
   int (*fn)(int) = (int (*)(int))dlsym(h, "plug_run");
   if (!fn) { printf("dlsym failed: %s\n", dlerror()); return 5; }
-  printf("plug=%d fp16=%.2f\n", fn(7), fp16_check(7));
+  if (dlsym(RTLD_DEFAULT, "plug_run")) return 8;
+  if (!dlopen(plugin, RTLD_NOW | RTLD_GLOBAL)) return 9;
+  if (!dlsym(RTLD_DEFAULT, "plug_run")) return 10;
+  volatile int input = 7;
+  printf("plug=%d fp16=%.2f\n", fn(7), fp16_check(input));
   return 0;
 }
 """
@@ -77,7 +98,7 @@ int main(void) { printf("portable_cli=%d\n", 40 + 2); return 0; }
 ###############
 def run(cmd: list[str], cwd: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run one subprocess and return its CompletedProcess."""
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=300)
 
 def build_app(app_dir: str, arch: str, src_dir: str) -> str:
     """Compile Demo.app (Demo + PlugIns/libplug.dylib + Frameworks/libdep.dylib) for `arch`."""
@@ -167,6 +188,13 @@ def test_bundle_portable(tmp: str) -> list[tuple[str, str]]:
         c_run = run([os.path.join(cli_out2, "translated")])
         rows.append(verdict("moved_cli_out_match", c_run.returncode == c_ora.returncode and c_run.stdout == c_ora.stdout,
                             "exit=%d out=%r err=%r" % (c_run.returncode, c_run.stdout, c_run.stderr.strip())))
+        image = os.path.join(cli_out2, "image0.bin")
+        with open(image, "rb") as f: original = f.read()
+        for label, data in (("changed", bytes([original[0] ^ 1]) + original[1:]), ("long", original + b"x"), ("short", original[:-1])):
+            with open(image, "wb") as f: f.write(data)
+            bad = run([os.path.join(cli_out2, "translated")])
+            rows.append(verdict("image_" + label, bad.returncode == 70 and "guest image" in bad.stderr and not bad.stdout,
+                                "exit=%d err=%r" % (bad.returncode, bad.stderr.strip())))
     return rows
 
 ###############

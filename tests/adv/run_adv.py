@@ -1,6 +1,6 @@
 """Adversarial bed for gdyld: builds every tests/adv program for arm64 (guest) and x86_64 (oracle), records the
 native stdout+exit as expected output, translates each arm64 build with sbt/gdyld.py and diffs its stdout+exit
-against the oracle (MATCH; LIMIT for a case that shows a known limit and differs), checks that unsupported cases stop
+against the oracle (MATCH requires identical stdout and exit status), checks that unsupported cases stop
 loudly at link or run time (LOUD-OK), and probes the shared Apple-arm64 varargs core (sbt/gvarargs.h + sbt/gbridge.hpp sp_printf).
 """
 
@@ -61,27 +61,6 @@ LOUD = {                                                               # test ->
 DECODED = {                                                            # test -> (functions whose br must decode, ones that must stay undecoded)
     "cgoto": (["_run8", "_run11"], ["_run_raw", "_run_ptr"]),
     "cgoto_patch": (["_run_patch", "_run_word"], [])}
-LIMIT = {                                                              # test -> the known limit it shows (gdyld abi_plan, recompile abi_check: shapes no compiler emits)
-    "abi_keep": "a hand-written callee gives x2 and x9 back from save slots for its caller's next call, which no compiled function does",
-    "abi_back": "a hand-written function reads its caller's x19 after restoring it",
-    "abi_tail": "a hand-written callee sets x9 and d16 for its caller's next call past a tail call into a function that keeps AAPCS64",
-    "abi_fwd": "hand-written callees with the convention of machine-outlined bodies (abi_fwd_ol: the outlined copy)",
-    "abi_edge": "hand-written callees with the convention of machine-outlined bodies (abi_edge_ol: the outlined copy)",
-    "abi_join": "hand-written callees with the convention of machine-outlined bodies (abi_join_ol: the outlined copy)",
-    "abi_lpe": "a hand-written callee sets x2 for its caller's next call",
-    "abi_ind": "a caller reads past the results of a call through a pointer or a stub",
-    "abi_gcs": "an export another image calls through its GOT reads x19 at entry",
-    "abi_gcw": "an export another image calls through a wrapper reads x19 at entry",
-    "abi_bxs": "an export another image calls through a pointer reads x19 at entry",
-    "abi_swl": "an image without register facts is trusted not to read x9 a call before the one into it passed on",
-    "abi_swn": "an image without register facts is trusted not to read x9 at entry",
-    "abi_swo": "an image without register facts is trusted to keep x21",
-    "abi_objc": "a method only a relative method list reaches reads x19 at entry",
-    "abi_nzcv": "a method only a relative method list reaches reads NZCV at entry",
-    "abi_brx": "the call sites past an undecoded br give their function no ABI facts",
-    "abi_xent": "a call to an extra entry gets the primary entry's facts",
-    "abi_psv": "a read of a callee-saved register after its prologue save is not an entry read",
-    "abi_sjp": "setjmp called through a pointer leaves its return site no resume point"}
 LC_ROUTINES_64, ROUTINES_SIZE = 0x1A, 72
 VA_CASES = [                                                           # (name, fmt, [(kind, C expr)]); kind d=double L=long double i=int p=ptr
     ("p12", "%d %u %ld %lld %c %f %e %g %s %x %hhd %zu",
@@ -141,6 +120,8 @@ def plan(root: str) -> dict[str, list[tuple[str, list[str], list[str]]]]:
                    + exe("abi_swo", ["abi_swo.c", lib("abi_swo", "swo")]),
         "abi_gcw": [(lib("abi_gcw", "gcw"), ["abi_gcs_lib.c"], iname("gcw"))] + exe("abi_gcw", ["abi_gcw.c", lib("abi_gcw", "gcw")]),
         "abi_bxs": [(lib("abi_bxs", "bxs"), ["abi_gcs_lib.c"], iname("bxs"))] + exe("abi_bxs", ["abi_bxs.c", lib("abi_bxs", "bxs")]),
+        "abi_dynamic": [(lib("abi_dynamic", "dyn"), ["abi_gcs_lib.c"], iname("dyn"))]
+                       + exe("abi_dynamic", ["abi_dynamic.c", lib("abi_dynamic", "dyn")]),
         "abi_lpe": exe("abi_lpe", ["abi_lpe.c"]),
         "abi_brx": exe("abi_brx", ["abi_brx.c"]),
         "abi_xent": exe("abi_xent", ["abi_xent.c"]),
@@ -299,7 +280,9 @@ def oracle(tests: dict[str, list[tuple[str, list[str], list[str]]]], sdk: str) -
         with open(os.path.join(BUILD, "expected", name + ".txt"), "w") as fh:
             fh.write(out + "EXIT %d\n" % rc)
         side = translated(name, exe["arm64"], sdk, out + "EXIT %d\n" % rc) if not errs["arm64"] else ["translated BLOCKED: arm64 build failed"]
-        VERDICTS.append((name, "BUILD-FAIL x86_64" if errs["x86_64"] else side[0].split(None, 1)[1]))
+        VERDICTS.append((name, "BUILD-FAIL x86_64" if errs["x86_64"] else
+                         "ORACLE-TIMEOUT" if rc == 999 else
+                         "ORACLE-FAIL exit %d" % rc if name.startswith("abi_") and rc else side[0].split(None, 1)[1]))
         lines.append("%-22s x86 build %s | arm64 build %s (%s) | native exit %d, %d stdout lines | %s" % (
             name, "ok" if not errs["x86_64"] else "FAIL", "ok" if not errs["arm64"] else "FAIL",
             archs_of(exe["arm64"]), rc, out.count("\n"), side[0]))
@@ -350,9 +333,8 @@ def translated(name: str, exe: str, sdk: str, want: str) -> list[str]:
     with open(os.path.join(BUILD, "translated", name + ".txt"), "w") as fh:
         fh.write(got)
     rc = int(got.rsplit("EXIT ", 1)[1]) if "EXIT " in got else 999
-    status = (loud_status(name, got, want, rc, err) if name in LOUD else
-              ("translated LIMIT (%s; %s)" % (LIMIT[name], first_diff(got, want)) if got != want else
-               "translated LIMIT-FIXED (%s, yet it matches)" % LIMIT[name]) if name in LIMIT else
+    status = ("translated TIMEOUT" if rc == 999 else
+              loud_status(name, got, want, rc, err) if name in LOUD else
               "translated MATCH" if got == want else "translated DIFF " + first_diff(got, want))
     status = decode_status(name, res["report"]) or status
     return [status] + info + (["stderr: " + err[-300:]] if err else [])
@@ -441,7 +423,12 @@ def gfmt_probe(sdk: str) -> list[str]:
     if r.returncode:
         return ["probe build FAIL: " + r.stderr.strip()[:600]]
     p = run([exe], timeout=RUN_TIMEOUT)
-    return p.stdout.strip().splitlines() + ["probe exit %d" % p.returncode]
+    lines = p.stdout.strip().splitlines()
+    expected = {name for name, _, _ in VA_CASES} | {"printf_9001"}
+    completed = {ln.split()[1] for ln in lines if ln.startswith("CASE ") and len(ln.split()) >= 3}
+    if p.returncode or completed != expected:
+        lines.append("probe FAIL: exit %d, unmatched cases %s" % (p.returncode, sorted(expected ^ completed)))
+    return lines
 
 
 ###############

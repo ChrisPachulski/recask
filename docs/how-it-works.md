@@ -13,7 +13,7 @@ An image that links `libobjc` and none of those gets the guest `libc++abi` as an
 Other dependencies are found through `@rpath` (the `LC_RPATH` entries of the load chain, innermost first), `@loader_path` and `@executable_path`.
 A dependency file with an x86-64 slice is a host image: it is bound and run natively, never translated.
 A required dependency that is not found raises `FileNotFoundError`; a missing weak dependency is skipped.
-Images get fixed addresses from `0x200000000`, each on a 16 MB boundary with at least 16 MB between images, and the guest C++ runtime always sits at `0x400000000`, `0x410000000` and `0x420000000`.
+Images start at `0x240000000` to avoid a host mapping observed near the second image in the previous layout. Each starts on a 16 MB boundary with at least 16 MB between images. The guest C++ runtime always sits at `0x400000000`, `0x410000000` and `0x420000000`.
 
 ## 2. Link
 
@@ -42,7 +42,8 @@ The lifter finds instructions by recursive descent from the function's entry and
 A `br` through a jump table is decoded when the table's base, its entries and a bound on the index are proven on every path to it: the bound from a `cmp` and `b.hi`/`b.hs` (other instructions may sit between them, as clang 21 schedules a load there) or from an `and` mask, the base from straight-line code or, for a base set before a loop, by constant propagation over the function's control-flow graph.
 When an indirect branch inside the function cannot be decoded, every instruction word of the function is lifted instead, and the branch becomes a switch over all of their addresses.
 Such a function runs slower (an undecoded table in SQLite's bytecode loop made the whole shell 2.3 times slower), and the translation report names each one in a `WARNING: ... undecoded br` line.
-The return sites of `setjmp`-family calls and the C++ landing pads become resume points, where a function can be re-entered in the middle.
+Return sites of direct `setjmp`-family calls and C++ landing pads become resume points, where a function can be re-entered in the middle.
+When any guest image binds a `setjmp`-family import, Recask also preserves reachable indirect-call continuations across the image graph because the pointer can be passed between functions.
 The functions are written in chunks of 6000 instructions as `image<k>_<j>.cc`, or `.c` when `GDYLD_CHUNK_LANG` is set to anything but `c++`, plus `image<k>_t.c`, which maps guest addresses to the C functions.
 The lift runs in forked worker processes when more than one lift job is allowed (`GDYLD_LIFT_JOBS`) and the images have at least 16 chunks in all.
 An instruction with no lifter case is listed in the result and replaced by a call that stops the program if it runs; [lifter.md](lifter.md) shows how to add one.
@@ -50,9 +51,17 @@ An instruction with no lifter case is listed in the result and replaced by a cal
 
 Calls between lifted functions follow the AAPCS64 register contract wherever `gdyld` can show the code keeps it.
 A call then stores to the CPU struct only what a callee may read (x0-x8, x16, x17, fp, lr, sp, v0-v7 and the flags), a return stores the results (x0, x1, fp, sp and v0-v3), and after a call only x0, x1, v0-v3 and the flags are read back; the callee-saved registers x19-x28 and v8-v15 stay in C locals across the call.
-Machine-outlined code and hand-written assembly can break the contract, so the lifter records, for every function, the registers past the arguments it reads at entry and the callee-saved registers it leaves changed; a register its own prologue saved counts as the function's.
-`gdyld` closes those facts over the direct calls in each image and the calls between images. A call into a function that breaks the contract stores and reloads every register, and that function's returns store every register.
-A call after which the caller reads a register the call may have changed gets the same treatment.
+Hand-written assembly and machine-outlined code can pass private arguments and return values in other registers.
+The lifter tracks which entry values a function reads and which callee-saved registers it changes without saving them.
+A stack save leaves the incoming register live until an overwrite, and a stack restore may bring it back.
+The lifter also traces register use backward from a call or return to the preceding calls whose results can reach it.
+The linker propagates these requirements through direct calls, library bindings, wrappers and tail calls until the register masks stop changing.
+Calls with extra requirements publish dirty registers and reload caller-saved values. Their callees publish the requested results.
+The caller reloads a callee-saved register when the target can change it.
+
+Indirect calls with a proven constant target use that target's requirements. Writable pointer slots and unresolved branches use the combined requirements of potential guest targets.
+When an import stub still points at a recognized inline libc helper and tracing is off, the caller can keep callee-saved registers in locals across that operation. The helper cannot call back into guest code or change those registers. A rewritten slot or an active diagnostic uses the normal dispatch path with its register transfers.
+The analysis treats a guest image without register facts conservatively. It includes relative Objective-C method pointers in both the register and flag analyses.
 An image keeps full register sync at every call when one of its functions that breaks the contract can be reached through a pointer or an export (an indirect call cannot tell), when it links a Swift library (Swift passes self, errors and async contexts in x20, x21 and x22), or when `GDYLD_ABI=0` is set.
 Functions with resume points also keep every store and reload, so the C++ unwinder and `longjmp` find callee-saved registers in the CPU struct.
 The translation report has one `register contract` line per image.
@@ -70,16 +79,18 @@ The output directory also receives these generated files:
 
 clang compiles the chunks for x86-64 at `-O2` and `host.cpp` as Objective-C++ at `-O1`, at most 8 at a time, and links `translated` with a 512 MB main-thread stack.
 Chunk objects go through a content-addressed cache keyed by the compiler version, the SDK build, the compile flags and the source text, in `sbt/build/objcache` or `GDYLD_OBJCACHE`.
+The compiler receives inline import addresses only for the stubs referenced in that chunk. Changing a referenced address invalidates the cached object. Other chunks can reuse their objects when the shared image header is unchanged.
+Images with full register synchronization omit the inactive register masks from that header.
 `compile_stats.json` records each compile's seconds and peak memory.
 `host_link_cmds.json` keeps the `host.cpp` compile and link commands, which `tools/relink_host.py` reruns after a change to the host runtime headers.
-A host dylib that the program loads through `@loader_path` or `@executable_path` is symlinked into the output directory.
+A host dylib that the program loads through `@loader_path` or `@executable_path` gets a link inside the output directory. Recask rejects paths that traverse a parent, cross a symlinked directory or collide with another entry. A link to the same target can be reused.
 A guest-host incompatibility found by the host link raises `LookupError` with the message `gdyld link: ...`.
 
 ## 6. Run
 
-When `translated` starts, its `main()` in `sbt/gbridge.hpp`:
+When `translated` starts, its `main()` in `sbt/gbridge_main.hpp`:
 
-1. maps the import slots and reads each `image<k>.bin` back to its address, stopping with `FATAL: cannot open guest image` if one is missing;
+1. maps import slots and loads the guest images from a single directory, checking their lengths and SHA-256 digests before binding imports,
 2. resolves every host import and writes the host binds, stopping with `FATAL: symbol not found in the host` for a missing non-weak one;
 3. registers the guest's Objective-C selectors, protocols, classes and categories, then its Swift records, with the host runtimes;
 4. runs `+load` methods and initializers in dependency order;
@@ -87,7 +98,7 @@ When `translated` starts, its `main()` in `sbt/gbridge.hpp`:
 
 When `main` returns, the thread-local destructors run and the process exits with `main`'s return value.
 Guest threads run on host threads, and each one gets a guest stack of the size its attributes ask for.
-`_NSGetExecutablePath` returns the original arm64 executable's path, not the path of `translated`.
+`_NSGetExecutablePath` returns the live executable path for a packaged application and the original guest path for a standalone translation.
 
 ## Diagnostic tools
 
