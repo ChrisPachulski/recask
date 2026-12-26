@@ -39,7 +39,6 @@ ELEM = {"add": ("{a}+{b}", "u"), "sub": ("{a}-{b}", "u"), "mul": ("(uint64_t){a}
         "uhadd": ("((uint64_t){a}+{b})>>1", "u"), "shadd": ("(uint64_t)(({sa}+{sb})>>1)", "u"),
         "urhadd": ("((uint64_t){a}+{b}+1)>>1", "u"), "srhadd": ("({sa}+{sb}+1)>>1", "u"),
         "uhsub": ("((int64_t){a}-{b})>>1", "u"), "shsub": ("({sa}-{sb})>>1", "u"),
-        "uaba": ("{d}+n_absdiff({a},{b})", "u"), "saba": ("{d}+n_absdiff({sa},{sb})", "u"),
         "ushl": ("n_ushl({a},{b})", "u"), "sshl": ("n_sshl({sa},{b})", "u"),
         "abs": ("{sa}<0?0-(uint64_t){a}:(uint64_t){a}", "u"), "neg": ("0-(uint64_t){a}", "u"),
         "cnt": ("__builtin_popcountll({a})", "u"), "clz": ("n_clz({a},{E})", "u"),
@@ -360,6 +359,16 @@ def lift_elem(ins: object, m: str, ops: list) -> str:
     srcs = [("a", a[1])] + ([("b", b[1])] if b else []) + [("d", d[1])]
     return finish(srcs, "{0}", body, wbits(d), d[1])
 
+def lift_aba(ins: object, m: str, ops: list) -> str:
+    """Accumulate unsigned lane distances, biasing signed inputs into unsigned order."""
+    d, a, b = [vinfo(ins, op) for op in ops]
+    vu = VU[d[2]]
+    bias = (1 << (d[2] - 1)) if m == "saba" else 0
+    body = [f"_a.{vu} ^= {bias}U; _b.{vu} ^= {bias}U;",
+            (f"_r.{vu} = _d.{vu} + (__builtin_elementwise_max(_a.{vu}, _b.{vu})"
+             f" - __builtin_elementwise_min(_a.{vu}, _b.{vu}));")]
+    return finish([("a", a[1]), ("b", b[1]), ("d", d[1])], "{0}", body, wbits(d), d[1])
+
 def lift_long(ins: object, m: str, ops: list) -> str:
     """Widening ops (ushll/sshll/shll, *addl/*subl, *addw/*subw, *mull), '2' forms read the high half."""
     base = m[:-1] if m.endswith("2") else m
@@ -613,6 +622,7 @@ def lift_crypto(ins: Any, m: str, ops: list) -> str:
 # dispatch
 ###############
 DISPATCH = {**{k: lift_elem for k in ELEM}, "orr": lift_imm_or_elem, "bic": lift_imm_or_elem,
+            "uaba": lift_aba, "saba": lift_aba,
             **{k: lift_long for k in LONG}, **{k + "2": lift_long for k in LONG},
             **{k: lift_narrow for k in NARROW}, **{k + "2": lift_narrow for k in NARROW},
             "fcvtl": lift_fcvtl, "fcvtl2": lift_fcvtl,
