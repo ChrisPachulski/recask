@@ -50,6 +50,10 @@ jobs:
           sbtenv/bin/pip install --upgrade pip
           sbtenv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Cache Swift corpus signatures
+        if: steps.sdk.outcome == 'success'
+        uses: ./.github/actions/swift-signatures
+
       - name: Cache guest C++ runtime (guestrt/lib)
         if: steps.sdk.outcome == 'success'
         id: cache-guestrt
@@ -129,6 +133,10 @@ jobs:
           /usr/bin/python3 -m venv sbtenv
           sbtenv/bin/pip install --upgrade pip
           sbtenv/bin/pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Cache Swift corpus signatures
+        if: steps.sdk.outcome == 'success'
+        uses: ./.github/actions/swift-signatures
 
       - name: Cache guest C++ runtime (guestrt/lib)
         id: cache-guestrt
