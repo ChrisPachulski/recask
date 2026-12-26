@@ -1224,8 +1224,11 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     names = sorted(set(keys.values()))
     weak = {n for _a, n, _ad, w in host_binds if w}
     extra = {**{n: (None, p) for n, p in host_files.items()}, **host_extra}
-    hdrs, link_flags = framework_headers(sdk, host_libs(images), extra)
-    hdrs += simd_math_header(sdk, {n[1][1:] for n in names})
+    libs = host_libs(images)
+    umbrellas, link_flags = framework_headers(sdk, libs, extra)
+    # Host-only declarations can conflict with the SDK's original types in the Objective-C scan.
+    vecs = objc_vecrecs(sdk, umbrellas) if LIBOBJC in libs else []
+    hdrs = umbrellas + simd_math_header(sdk, {n[1][1:] for n in names})
     declared, usable = declared_names(sdk, hdrs)
     wanted = {n[1][1:].partition("$")[0] for n in names if n[1].startswith("_")} - declared
     lapack = ["-DACCELERATE_NEW_LAPACK"] if any("$NEWLAPACK" in n[1] for n in names) else []
@@ -1241,7 +1244,8 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     report += [ln for _e, _f, rep in ext_out for ln in rep]
     bridge, classes = bridge_hpp(names, declared, {lib: p for lib, (_h, p) in extra.items()}, weak, v8idx, protos, noesc, ui, frozenset(allp),
                                  {k: v for ents, _f, _r in ext_out for k, v in ents.items()})
-    dlt = [] if v8 else [n for n in dl_named(images, set(allp)) if n not in noesc and "_" + n not in {k[1] for k in names}]
+    imported = {key[1] for key in names}
+    dlt = [] if v8 else [n for n in dl_named(images, set(allp) - gone) if n not in noesc and "_" + n not in imported]
     bridge += dltyped_hpp(dlt)
     report.append("dlsym: %d host functions typed by name (named in the guest and declared)" % len(dlt))
     link_flags += ["-Wl,-U," + n[1] for n in sorted(weak) if n[1] in classes.get("prototype", []) + classes.get("suffixed", [])]
@@ -1296,12 +1300,11 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     units.append(os.path.join(out_dir, "gd_disp.c"))
     open(units[-1], "w").write(dispatch_text(images, len(names), leaf))
     open(os.path.join(out_dir, "bridge.hpp"), "w").write(bridge)
-    vmeth = objc_variadics(sdk, [h for h in hdrs if not os.path.isabs(h)]) if LIBOBJC in host_libs(images) else []   # framework umbrellas
+    vmeth = objc_variadics(sdk, [h for h in umbrellas if not os.path.isabs(h)]) if LIBOBJC in libs else []
     open(os.path.join(out_dir, "layout.hpp"), "w").write(layout_hpp(images, files, host_binds, names, inits, tlvs, bool(v8),
                                                                     (order, init_img), oc, vmeth))
     host_hdrs = BASE_HEADERS + [h for h in usable if h not in BASE_HEADERS]
-    fp = objc_fnparams(sdk, [h for h in usable if not os.path.isabs(h) and h not in BASE_HEADERS]) if LIBOBJC in host_libs(images) else []
-    vecs = objc_vecrecs(sdk, hdrs) if LIBOBJC in host_libs(images) else []   # every framework umbrella and extra host header
+    fp = objc_fnparams(sdk, [h for h in usable if not os.path.isabs(h) and h not in BASE_HEADERS]) if LIBOBJC in libs else []
     ok = compiling_types(sdk, host_hdrs, sorted({r[4] for r in fp})) if fp else set()
     open(os.path.join(out_dir, "gdyld_gen.hpp"), "w").write(gen_hpp(*dl_rows(images), [r for r in fp if r[4] in ok], vecs,
                                                                  claim_stubs(images, host_binds)))

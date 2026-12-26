@@ -90,6 +90,9 @@ int main(void) {
 
 CLI_SRC = r"""
 #include <stdio.h>
+/* Guest strings alone must not create C++ references to unavailable SDK declarations. */
+__attribute__((used)) static const char candidates[] =
+    "\0objc_retainedObject\0objc_unretainedObject\0objc_unretainedPointer";
 int main(void) { printf("portable_cli=%d\n", 40 + 2); return 0; }
 """
 

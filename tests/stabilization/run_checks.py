@@ -75,6 +75,23 @@ int main(void) {
     subprocess.run(["clang++", "-arch", "x86_64", *objects, "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
+def objc_header_scan(tmp: Path) -> None:
+    """Scan original ObjC headers before adding generated C declarations for the host."""
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    header = tmp / "Vectors.h"
+    header.write_text("typedef float V __attribute__((ext_vector_type(4)));\n"
+                      "typedef struct { V v; } Box;\n@interface Probe\n- (Box)vectorBox;\n@end\n")
+    image = {"main_off": 1, "host_files": {}, "resolved": [("host", gdyld.LIBOBJC), ("host", "probe")]}
+    with patch.object(gdyld, "load_images", return_value=[image]), patch.object(gdyld, "link", return_value=([], [], [])), \
+         patch.object(gdyld, "objc_vecrecs", wraps=gdyld.objc_vecrecs) as scan, \
+         patch.object(gdyld, "simd_math_header", return_value=["generated.h"]), \
+         patch.object(gdyld, "declared_names", side_effect=StopIteration) as host:
+        with contextlib.suppress(StopIteration):
+            gdyld.translate("probe", str(tmp / "headers"), sdk, {"probe": (str(header), "probe.dylib")})
+        scan.assert_called_once_with(sdk, [str(header)])
+        host.assert_called_once_with(sdk, [str(header), "generated.h"])
+    assert "vectorBox" in {name for name, _ in gdyld.objc_vecrecs(sdk, [str(header)])}
+
 def swift_cache(tmp: Path) -> None:
     """Parallel signature writers retain the union, and SDK changes invalidate the snapshot."""
     with patch.object(gswift, "DERIVED", str(tmp / "derived")), patch.object(gswift.gswift_iface, "toolchain_id", side_effect=str):
@@ -218,6 +235,7 @@ def checks(tmp: Path) -> None:
     subprocess.run([str(exe)], check=True)
     leaf_dispatch(tmp)
     cross_chunk(tmp)
+    objc_header_scan(tmp)
     swift_cache(tmp)
 
 ###############
