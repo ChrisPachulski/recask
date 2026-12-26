@@ -82,8 +82,12 @@ jobs:
           if-no-files-found: ignore
 
   asan:
-    name: ASan Host-Runtime Suite (14 beds)
+    name: ASan / ${{ matrix.group }}
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_asan)
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [adv, cxx, callbacks, objc]
     runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
@@ -120,13 +124,15 @@ jobs:
         if: steps.cache-guestrt.outputs.cache-hit != 'true'
         run: guestrt/build.sh
 
-      - name: Run 14-bed --asan preset
-        run: sbtenv/bin/python tools/run_beds.py --asan --jobs=4
+      - name: Run ASan group
+        env:
+          RECASK_ASAN_GROUP: ${{ matrix.group }}
+        run: sbtenv/bin/python tools/run_beds.py --asan --jobs=2
 
       - name: Upload bed logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: asan-bed-logs
+          name: asan-bed-logs-${{ matrix.group }}
           path: tests/beds_logs/
           if-no-files-found: ignore
