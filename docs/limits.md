@@ -22,6 +22,9 @@ Instructions with no lifter case do not stop the build.
 
 ## Instructions
 
+- **Thread identity** — Recask recognizes the Darwin arm64 inline sequence that reads `TPIDRRO_EL0`, clears the bottom three bits, and loads the current pthread into the same register. It requires a single entry into the sequence. Raw thread pointer reads, alternate slots and escaping pointers stay unsupported. The instruction screen is deliberately conservative because it checks each word in isolation. See Apple's [thread-specific data layout](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/os/tsd.h).
+- **Counter frequency** — `CNTFRQ_EL0` reads 24 MHz, the frequency of the translated virtual and physical counters.
+
 - **FP16** — the supported scalar and vector forms are exercised in `sbt/cases_fp16.py`. Half-precision across-lane min/max reductions and reciprocal-step operations remain unsupported.
 
 - **No lifter case** — `FATAL: unsupported instruction at 0x...` when the instruction runs.

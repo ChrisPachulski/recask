@@ -12,6 +12,7 @@ Run commands from the Recask root after the [normal setup](../README.md#install)
 | Can Recask generate and compile the host bridge? | `tools/compat.py analyze My.app --host-only --output host.json` |
 | What related forms have reference tests? | `tools/compat.py family usdot --exercise` |
 | Did a runtime header edit break a previously linked build? | `tools/relink_host.py out` |
+| Can the saved objects link with a different layout? | `tools/relink_host.py out --objects-only` |
 
 Use new filenames for `--output`. Each command prints one JSON object per input. Without either mode switch, `analyze` runs both checks. It reads a thin arm64 Mach-O or resolves the executable and plugin graph of a .app. Use `--extra-dylib=PATH` for other plugins and `--scan-bundle` when passing a bundle's executable directly. The UI guard stays enabled unless you specify `--ui-guard-off`.
 
@@ -39,6 +40,7 @@ The checked-in corpus uses synthetic words from byte processing, rounding, stora
 
 ```sh
 export GDYLD_LIFT_CACHE="$PWD/sbt/build/lift-cache"
+export GDYLD_PROGRESS=1
 sbtenv/bin/python tools/translate.py ./hello out
 sbtenv/bin/python tools/bundle_app.py My.app Intel.app --work=work
 ```
@@ -54,3 +56,11 @@ sbtenv/bin/python tools/bundle_app.py My.app Repacked.app --reuse=work/build-EXA
 ```
 
 Reuse explicitly selects the previous executable. It checks guest image identities, native dependencies, the UI guard, the translated binary and each stored image. Preserve the original plugin options. Changes to compiler flags, translator code or runtime headers require a rebuild to take effect. Validate the resulting package and run a representative workload before promotion.
+
+## Large Intel links
+
+The default `GDYLD_LINK_MODE=auto` tries a single executable first. If the linker reports an out-of-range Intel displacement, Recask groups complete guest images into native code libraries. Each group targets 1,280 MiB of input objects. An individual image is never split across groups. A single oversized image can still exceed the linker's range.
+
+The executable reserves guest addresses before the first lookup loads the code libraries. Keep every `RecaskCode*.dylib` beside `translated` when moving a command-line build. Bundle packaging copies and signs these libraries with the executable. Use `GDYLD_LINK_MODE=split` to test this path on small inputs or `single` to reproduce an original linker diagnostic.
+
+To retry a failed link from an older trusted build, keep the original checkout and all its objects in place. Run `sbtenv/bin/python tools/relink_host.py out --objects-only`. This runs commands saved in the build and rewrites its output. It does not retranslate guest instructions, regenerate host bridges, validate unsupported paths or promote a failed bundle. Rebuilding changed instructions still requires a fresh translation.

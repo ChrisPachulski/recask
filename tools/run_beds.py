@@ -1,12 +1,12 @@
 """Runs the main bed list in parallel workers (GPU beds afterwards, one at a time), one log per bed, and prints each
 bed's exit, seconds and summary line. Use --fast=<group> for one CI group. Extra beds (tools/beds_local.txt, optional) run after the
-built-in ones. Usage: run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [bed names ...] (default: all, 4 jobs).
+built-in ones. Usage: run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [--max-seconds=N] [bed names ...] (default: all, 4 jobs).
 Every runner exits 1 when a case fails (sbt/gate.py; known gaps are listed in the runner); exit 1 if any bed exited nonzero."""
 ###############
 # imports and constants
 ###############
 from __future__ import annotations
-import concurrent.futures, os, re, subprocess, sys, time
+import concurrent.futures, json, math, os, re, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = sys.executable
@@ -95,13 +95,13 @@ def run_env(asan: bool) -> dict[str, str]:
 
 def run_one(name: str, args: list[str], log: str, env: dict[str, str]) -> tuple[str, int, float]:
     """(name, exit status, seconds) for one bed (plus its follow-on step), output in <log>/<name>.log."""
-    t0 = time.time()
+    t0 = time.monotonic()
     with open(os.path.join(log, name + ".log"), "w") as out:
         rc = subprocess.run([PY] + args, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
         if rc == 0 and name in AFTER:
             out.flush()
             rc = subprocess.run([PY] + AFTER[name], cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
-    return name, rc, time.time() - t0
+    return name, rc, time.monotonic() - t0
 
 def summary_line(name: str, log: str) -> str:
     """Last summary-looking line of a bed's log, or '(no summary line)'."""
@@ -120,7 +120,12 @@ def run_all(beds: list, gpu: list, jobs: int, log: str, env: dict[str, str]) -> 
 GROUPS = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--fast=")]
 if GROUPS and (len(GROUPS) != 1 or GROUPS[0] not in FAST_GROUPS or "--fast" in sys.argv[1:]):
     raise SystemExit("choose one --fast group: " + ", ".join(FAST_GROUPS))
-JOBS, LOG, PICK, FAST, ASAN = options(["--fast" if a.startswith("--fast=") else a for a in sys.argv[1:]])
+LIMITS = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--max-seconds=")]
+try: LIMIT = float(LIMITS[0]) if LIMITS else None
+except ValueError: raise SystemExit("--max-seconds requires a positive number") from None
+if len(LIMITS) > 1 or (LIMIT is not None and not 0 < LIMIT < math.inf):
+    raise SystemExit("supply one positive finite --max-seconds limit")
+JOBS, LOG, PICK, FAST, ASAN = options(["--fast" if a.startswith("--fast=") else a for a in sys.argv[1:] if not a.startswith("--max-seconds=")])
 if GROUPS and PICK: raise SystemExit("cannot combine a fast group with explicit beds")
 ENV = run_env(ASAN)
 PRESET = FAST_GROUPS[GROUPS[0]] if GROUPS else FAST_BEDS if FAST else ASAN_BEDS if ASAN else None
@@ -140,9 +145,22 @@ if ASAN and (GROUP := os.environ.get("RECASK_ASAN_GROUP")):
     CPU_SEL = [bed for bed in CPU_SEL if bed[0] in ASAN_GROUPS[GROUP]]
 if not CPU_SEL and not GPU_SEL: raise SystemExit("no beds selected")
 os.makedirs(LOG, exist_ok=True)
-T0 = time.time()
+T0 = time.monotonic()
 RESULTS = run_all(CPU_SEL, GPU_SEL, JOBS, LOG, ENV)
+WALL = time.monotonic() - T0
 for _n, _rc, _s in RESULTS: print("%-18s exit %d %5.0f s | %s" % (_n, _rc, _s, summary_line(_n, LOG)))
 BAD = [n for n, rc, _ in RESULTS if rc != 0]
-print("beds %d, wall %.0f s, sum %.0f s, %d jobs, nonzero exits: %s" % (len(RESULTS), time.time() - T0, sum(s for _, _, s in RESULTS), JOBS, BAD or "none"))
-sys.exit(1 if BAD else 0)
+print("beds %d, wall %.0f s, sum %.0f s, %d jobs, nonzero exits: %s" % (len(RESULTS), WALL, sum(s for _, _, s in RESULTS), JOBS, BAD or "none"))
+OVER = LIMIT is not None and WALL > LIMIT
+if OVER: print(f"wall time {WALL:.2f}s exceeds budget {LIMIT}s")
+with tempfile.NamedTemporaryFile(mode="w", dir=LOG, delete=False) as _report:
+    json.dump({"wall_seconds": WALL, "jobs": JOBS, "limit_seconds": LIMIT, "over_budget": OVER,
+               "sanitizer": ENV.get("GDYLD_SANITIZE", ""), "link_mode": ENV.get("GDYLD_LINK_MODE", "auto"),
+               "beds": [{"name": n, "exit": rc, "seconds": s} for n, rc, s in RESULTS]}, _report, indent=2)
+os.replace(_report.name, os.path.join(LOG, "timings.json"))
+if os.environ.get("GITHUB_STEP_SUMMARY"):
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as _summary:
+        print(f"### {len(RESULTS)} beds in {WALL:.1f}s\n\nBed | Exit | Seconds\n---|---:|---:", file=_summary)
+        for _n, _rc, _s in sorted(RESULTS, key=lambda row: -row[2]):
+            print(f"{_n} | {_rc} | {_s:.1f}", file=_summary)
+sys.exit(1 if BAD or OVER else 0)

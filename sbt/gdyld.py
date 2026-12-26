@@ -14,6 +14,8 @@ from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 import macho
 import lift_cache
 import compatibility
+import native_link
+from build_progress import stage, track
 import recompile as R
 import gswift
 from gdyld_load import (GUESTRT as GUESTRT, LIBOBJC, LIBUNWIND, MASK64, code_sections,
@@ -800,11 +802,11 @@ def lift_images(images: list, out_dir: str, host_gots: list[frozenset], jobs: in
     ctx = {"images": images, "pre": pres, "sc": [source_context(img, p["ents"]) for img, p in zip(images, pres)], "plan": good_plans, "out_dir": out_dir}
     tasks = lift_tasks(good_plans)
     if small or jobs <= 1:
-        done = [lift_task(ctx, t) for t in tasks]
+        done = list(track("Translating batches", (lift_task(ctx, t) for t in tasks), len(tasks)))
     else:
         with concurrent.futures.ProcessPoolExecutor(min(jobs, len(tasks)), mp_context=multiprocessing.get_context("fork"),
                                                     initializer=lift_worker_init, initargs=(ctx,)) as pool:
-            done = list(pool.map(lift_task_forked, tasks))
+            done = list(track("Translating batches", pool.map(lift_task_forked, tasks), len(tasks)))
     rss: dict[int, int] = {}
     for _c, _t, pid, r in done: rss[pid] = max(rss.get(pid, 0), r)
     by_img = [[d for t, d in zip(tasks, done) if t[0] == k] for k in range(len(images))]
@@ -1195,16 +1197,42 @@ def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flag
             [CLANGXX, "-arch", "x86_64", "-std=c++17", "-O2", "-w", "-funwind-tables", "-c", u, "-o", u + ".o"] if u.endswith("_eh.cpp") else
             host_command(out_dir, u, host_flags) for u in units]
     with concurrent.futures.ThreadPoolExecutor(BUILD_JOBS) as pool:
-        results = list(pool.map(lambda c: cached_compile(c) if c[-3].endswith((".c", ".cc", "_eh.cpp")) else run_timed(c), cmds))
+        compiled = pool.map(lambda c: cached_compile(c) if c[-3].endswith((".c", ".cc", "_eh.cpp")) else run_timed(c), cmds)
+        results = list(track("Compiling units", compiled, len(cmds)))
     stats = [(os.path.basename(c[-3]), r.secs, r.rss) for c, r in zip(cmds, results)]
     bad = [r for r in results if r.returncode]
     if bad: return "compiler exited %d: %s" % (bad[0].returncode, bad[0].stderr), stats
     lk = [CLANGXX, "-arch", "x86_64"] + SAN_HOST_FLAGS + [u + ".o" for u in units] + link_flags + ["-Wl,-stack_size," + HOST_MAIN_STACK, "-o", exe]
-    json.dump({"host": next((c for c in cmds if c[-3].endswith("host.cpp")), []), "link": lk}, open(os.path.join(out_dir, "host_link_cmds.json"), "w"))
-    r = run_timed(lk)                                                 # host_link_cmds.json: tools/relink_host.py redoes these two steps
-    return ("linker exited %d: %s" % (r.returncode, r.stderr) if r.returncode else ""), stats + [("link", r.secs, r.rss)]
+    host = next((c for c in cmds if c[-3].endswith("host.cpp")), [])
+    err, link_stats = link_objects(out_dir, host, lk)
+    return err, stats + link_stats
 
-BUILD_NAME = re.compile(r"(?:translated|gen|compatibility\.json|host_link_cmds\.json|compile_stats\.json|(?:host\.cpp|gd_disp\.c)(?:\.o)?|"
+def link_objects(out_dir: str, host: list[str], lk: list[str]) -> tuple[str, list]:
+    """Retry an out-of-range Intel link with separately loaded code, retaining ordinary link diagnostics."""
+    mode = os.environ.get("GDYLD_LINK_MODE", "auto")
+    if mode not in ("auto", "single", "split"): raise ValueError("GDYLD_LINK_MODE must be auto, single or split")
+    plan = Path(out_dir) / "host_link_cmds.json"
+    compatibility.publish(plan, {"host": host, "link": lk})
+    stats = []
+    if mode != "split":
+        stage("Linking Intel executable")
+        r = run_timed(lk)
+        stats.append(("link", r.secs, r.rss))
+        if not r.returncode: return "", stats
+        if mode == "single" or not re.search(r"(?:RIP-relative reference|branch|signed 32-bit displacement) out of range", r.stderr, re.I):
+            return "linker exited %d: %s" % (r.returncode, r.stderr), stats
+        stats[-1] = ("link-before-split", r.secs, r.rss)
+    commands, final = native_link.split_commands(lk, lk[3:-2], Path(out_dir), SAN_HOST_FLAGS)
+    stage(f"Linking {len(commands)-1} Intel code libraries and host")
+    for cmd in [*commands, final]:
+        r = run_timed(cmd)
+        label = "link" if cmd is final else os.path.basename(cmd[-1])
+        stats.append((label, r.secs, r.rss))
+        if r.returncode: return f"split link failed at {label} (exit {r.returncode}): {r.stderr}", stats
+    compatibility.publish(plan, {"host": host, "link": final, "original_link": lk, "libraries": len(commands)-1})
+    return "", stats
+
+BUILD_NAME = re.compile(r"(?:translated|gen|compatibility\.json|host_link_cmds\.json|compile_stats\.json|RecaskCode\d+\.dylib|(?:host\.cpp|gd_disp\.c|gd_loader\.c)(?:\.o)?|"
                         r"(?:bridge|layout|gdyld_gen|swift_gen)\.hpp|gd_flags_\d+\.h|image\d+(?:\.bin|_[\w]+\.c(?:c|pp)?(?:\.o)?))", re.I)
 
 def check_outputs(out_dir: str) -> None:
@@ -1236,11 +1264,13 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     os.makedirs(out_dir, exist_ok=True)
     check_outputs(out_dir)
     t0 = time.time()
+    stage("Loading guest images")
     images = load_images(exe_path, frozenset(host_extra), extra_dylibs)
     if images[0]["main_off"] is None: raise ValueError("%s has no LC_MAIN" % exe_path)
     host_files = images[0]["host_files"]
     v8 = v8_libs(host_files)
     flats, host_binds, report = link(images)
+    stage(f"Checking SDK headers and imports for {len(images)} images")
     # Even a slot used by an import stub may also be read as a function pointer.
     if any(n in SETJMP for _, (_, n), _, _ in host_binds):
         for img in images: img["indirect_setjmp"] = True
@@ -1303,12 +1333,14 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     t_lift = time.time()
     lifts: list[dict] = []
     if not host_only:
+        stage("Planning translation")
         lifts, lstats = lift_images(images, out_dir, [host_gots_of(img, host_binds) for img in images])
         report.append("lift: %.0f s, %s" % (time.time() - t_lift, lstats))
         manifest = Path(out_dir) / "compatibility.json"
         count = compatibility.record(manifest, images, lifts, lstats)
         if require_supported and count:
             raise ValueError(f"{count} unsupported instructions before compilation, see {manifest}")
+        stage(f"Planning register transfers · {lstats.get('cache_hits', 0)} cached chunks")
     for img, li, (why, xd, xg, rets, keep, ocs, nol) in zip(images, lifts, abi_plan(images, lifts) if lifts else []):
         units += li["units"]; ninsn += li["instructions"]; nres += li["resumable"]
         plans.append((li["units"], flag_plan(li["flags"], li["flag_readers_taken"], li["flag_extra"], host=li["flag_host"]), (not why, rets, xd, xg, keep, ocs)))
@@ -1366,15 +1398,18 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     t1 = time.time()
     host_flags = (v8_host_flags(sdk, gen) if v8 else []) + [f for _e, fl, _r in ext_out for f in fl]
     if host_only:
+        stage("Compiling host bridge")
         check = run_timed(host_command(out_dir, units[-1], host_flags))
         return {"images": files, "classes": classes, "report": report, "host_exit": check.returncode,
                 "diagnostics": check.stderr, "seconds": time.time() - t0}
     err, stats = compile_all(out_dir, units, link_flags, exe, host_flags or None, unit_flags)
+    libraries = [name for name, _, _ in stats if name.endswith(".dylib")]
+    if libraries: report.append("split Intel link: keep beside translated: " + ", ".join(libraries))
     json.dump(stats, open(os.path.join(out_dir, "compile_stats.json"), "w"))
     # Classify the complete diagnostics before trimming the report for callers.
     if reason := link_errors(err): raise LookupError("gdyld link: " + reason)
     if len(err) > 3000: err = err[:1500] + "\n...\n" + err[-1500:]
     report.append("init order: %s | %d initializers | TLV images %d | instructions lifted %d | resumable functions %d"
                   % ([os.path.basename(images[i]["path"]) for i in order], len(inits), len(tlvs), ninsn, nres))
-    return {"exe": exe, "images": files, "report": report, "error": err, "unsupported": unsupported, "classes": classes, "stats": stats,
+    return {"exe": exe, "images": files, "libraries": libraries, "report": report, "error": err, "unsupported": unsupported, "classes": classes, "stats": stats,
             "lift_secs": t1 - t0, "build_secs": time.time() - t1, "host_files": host_files, "units": len(units)}

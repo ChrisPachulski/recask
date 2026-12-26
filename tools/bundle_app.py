@@ -16,6 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "sbt"))
 import gdyld  # noqa: E402  (the translator library)
 import compatibility  # noqa: E402
+import native_link  # noqa: E402
 
 USAGE = ("usage: bundle_app.py <input.app> <output.app> [--ui-guard-off] "
          "[--sign=<identity>|--no-sign] [--no-scan] [--work=<dir>|--reuse=<build-dir>] [--extra-dylib=<path>]")
@@ -53,9 +54,9 @@ def file_hash(path: Path) -> str:
         for block in iter(lambda: f.read(1024 * 1024), b""): sha.update(block)
     return sha.hexdigest()
 
-def receipt(folder: str, inputs: list, hosts: dict, guard: bool) -> dict:
+def receipt(folder: str, inputs: list, hosts: dict, guard: bool, libraries: list[str]) -> dict:
     """Bind a successful translation to the guest graph, native libraries and exact output bytes."""
-    outputs = ["translated"] + [f"image{k}.bin" for k in range(len(inputs))]
+    outputs = ["translated", *libraries] + [f"image{k}.bin" for k in range(len(inputs))]
     return {"version": 1, "ui_guard": guard, "inputs": inputs,
             "hosts": {name: [path, file_hash(Path(path))] for name, path in hosts.items()},
             "outputs": {name: file_hash(Path(bundle_path(folder, name))) for name in outputs}}
@@ -66,12 +67,16 @@ def run_cmd(cmd: list[str], label: str) -> None:
     if r.returncode != 0:
         raise SystemExit("bundle_app.py: %s failed (exit %d): %s" % (label, r.returncode, (r.stderr or r.stdout).strip()[-1000:]))
 
-def stage_bundle(in_app: str, out_app: str, exe_name: str, work_dir: str, sign_id: str | None, images: list[str]) -> None:
+def stage_bundle(in_app: str, out_app: str, exe_name: str, work_dir: str, sign_id: str | None, images: list[str], libraries: list[str]) -> None:
     """Install only the current translation's artifacts into a fresh private copy."""
     shutil.copytree(in_app, out_app, symlinks=True)
     dst_exe = bundle_path(out_app, "Contents", "MacOS", exe_name)
     shutil.copy2(os.path.join(work_dir, "translated"), dst_exe)
     os.chmod(dst_exe, 0o755)
+    for name in libraries:
+        target = bundle_path(out_app, "Contents", "MacOS", name)
+        if os.path.lexists(target): raise ValueError("code library would replace an existing bundle file: " + name)
+        shutil.copy2(bundle_path(work_dir, name), target)
     recask_dir = bundle_path(out_app, "Contents", "Resources", "recask")
     os.makedirs(recask_dir)
     for b in images: shutil.copy2(b, os.path.join(recask_dir, os.path.basename(b)))
@@ -95,7 +100,10 @@ def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, s
             if reuse:
                 graph = gdyld.load_images(exe_path, frozenset(), extras)
                 inputs = [compatibility.identity(i) for i in graph]
-                if json.loads(saved.read_text()) != receipt(wdir, inputs, graph[0]["host_files"], ui_guard):
+                count = json.loads((Path(wdir) / "host_link_cmds.json").read_text()).get("libraries", 0)
+                if type(count) is not int or not 0 <= count <= len(inputs): raise ValueError("invalid code library count")
+                libraries = [native_link.library_name(k) for k in range(count)]
+                if json.loads(saved.read_text()) != receipt(wdir, inputs, graph[0]["host_files"], ui_guard, libraries):
                     raise ValueError("bundle inputs, UI guard or build artifacts changed")
                 images = [bundle_path(wdir, f"image{k}.bin") for k in range(len(graph))]
             else:
@@ -103,11 +111,12 @@ def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, s
                 res = gdyld.translate(exe_path, wdir, sdk, ui_guard=ui_guard, extra_dylibs=extras or None, require_supported=True)
                 if res["error"] or res["unsupported"]:
                     raise SystemExit("bundle_app.py: build failed (unsupported=%d, error=%s)" % (
-                        len(res["unsupported"]), res["error"][-1000:] or "none"))
+                        len(res["unsupported"]), res["error"] or "none"))
                 images = res["images"]
+                libraries = res["libraries"]
                 if work_dir:
                     inputs = json.loads((Path(wdir) / "compatibility.json").read_text())["images"]
-                    compatibility.publish(saved, receipt(wdir, inputs, res["host_files"], ui_guard))
+                    compatibility.publish(saved, receipt(wdir, inputs, res["host_files"], ui_guard, libraries))
                     print("reusable build:", wdir)
         except (ValueError, OSError, LookupError, MemoryError) as e:
             if isinstance(e, (KeyError, IndexError)): raise
@@ -116,7 +125,7 @@ def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, s
         os.makedirs(parent, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as staging:
             staged = os.path.join(staging, os.path.basename(out_app))
-            stage_bundle(in_app, staged, exe_name, wdir, sign_id, images)
+            stage_bundle(in_app, staged, exe_name, wdir, sign_id, images, libraries)
             validate_paths(in_app, out_app, reuse or work_dir)
             publish(staged, out_app)
         nbins = len(images)

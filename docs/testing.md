@@ -12,6 +12,10 @@ Most runners write their builds to a `build/` or `build_*/` directory next to th
 
 ## Run the beds
 
+Each invocation records wall time, worker count, sanitizer, link mode, individual times and exit codes in `timings.json` beside its logs. Use separate `--log` directories for concurrent invocations. GitHub Actions also receives a slowest-first step summary. To enforce a measured wall-time budget, pass `--max-seconds=N`. The runner finishes all selected beds and exits 1 on an overrun even when every test succeeded. Compare like hardware and concurrency.
+
+The portable bundle bed forces split linking. It checks non-local jumps, plugin calls, moving a signed app, rejecting a missing code library, and reusing a build after validating its artifacts. To exercise split linking across language boundaries, run `GDYLD_LINK_MODE=split sbtenv/bin/python tools/run_beds.py adv cxx objc swift`.
+
 ```sh
 sbtenv/bin/python tools/run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [bed names ...]
 ```

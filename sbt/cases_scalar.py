@@ -234,6 +234,10 @@ CASES += [{"name": "ldadd Rt==Rs, swpal base==Rt", "asm": "ldadd w8, w8, [x0]\ns
                      6: (LO_JUNK, HI), 7: (LO_JUNK, HI), 8: (LO_JUNK, HI), 9: (LO_JUNK, HI), 10: (LO_JUNK, HI), 11: (5, HI), 12: (5, 7)}}]
 
 CASES += [
+    {"name": "bfc clears field and upper W", "asm": "bfc w0,#15,#1\nbfc w1,#1,#31\nret",
+     "regs": {0: 0xffffffffffffffff, 1: 0xffffffff76543211}},
+    {"name": "bfc across word boundary", "asm": "bfc x0,#29,#23\nbfc x1,#63,#1\nret",
+     "regs": {0: 0xfeedfacecafebeef, 1: 0xffffffffffffffff}},
     {"name": "wsp write zero extends", "asm": "mov wsp, w0\nret", "regs": {0: 0x100000010}},
     {"name": "wsp add wraps", "asm": "add wsp, wsp, #16\nret", "regs": {"sp": 0xfffffff0}},
     {"name": "wsp compare low bits", "asm": "cmp wsp, #16\nret", "regs": {"sp": 0x100000010}, "flags": True},

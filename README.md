@@ -63,6 +63,21 @@ The script downloads the LLVM 20.1.8 source release from GitHub when `guestrt/sr
 
 Use trusted executables and libraries. Recask runs guest code with your account’s permissions and calls native frameworks. The UI guard only restricts window and GPU operations. Use a dedicated build directory since translation rewrites generated files there.
 
+### Desktop
+
+On an Intel Mac with macOS 13 or later, complete the setup above and run
+
+```sh
+tools/build_desktop.sh
+open sbt/build/Recask.app
+```
+
+Choose a trusted application, then **Check compatibility**. Review the report before choosing **Create Intel copy** and a destination folder. Window and GPU calls are blocked by default. The app never launches the result automatically. **Show in Finder** opens the job folder or selects the completed app.
+
+Keep Recask.app in the checkout. It uses the project's interpreter, tools and runtime. Jobs live in `sbt/build/desktop-jobs` and share `sbt/build/lift-cache`. Large applications can consume many gigabytes. You can remove completed job folders and the cache once their contents are no longer needed.
+
+### Command line
+
 Write a small C program, `hello.c`:
 
 ```c
@@ -104,9 +119,11 @@ Three things to know before your own program:
 
 Run `sbtenv/bin/python tools/compat.py analyze My.app --output scan.json` to screen a bundle and compile its host bridge without running the app. Pass a thin arm64 executable instead for a command-line program. Use `--host-only` to isolate SDK and ABI issues.
 
-For repeat translations, set `GDYLD_LIFT_CACHE="$PWD/sbt/build/lift-cache"` in the build environment. See [incremental builds](docs/incremental.md) for replaying failures, recovering interrupted jobs, running family tests and repackaging without recompiling.
+For repeat translations, export `GDYLD_LIFT_CACHE="$PWD/sbt/build/lift-cache"`. Set `GDYLD_PROGRESS=1` for stage updates and estimated remaining time on stderr. See [incremental builds](docs/incremental.md) for replaying failures, recovering interrupted jobs, running family tests and repackaging without recompiling.
 
 ## What it runs
+
+The [compatibility matrix](docs/qualification.md) distinguishes linking, startup and verified workloads. Each row gives the check to repeat and what remains unverified.
 
 Four programs, each with a script under `examples/` that downloads its inputs at pinned hashes and checks the result.
 The numbers are from an Intel iMac (Core i9-10910, AMD Radeon Pro 5700).

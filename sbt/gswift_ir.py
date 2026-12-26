@@ -15,6 +15,7 @@ PRE_WORDS = {"declare", "define", "internal", "hidden", "private", "linkonce_odr
              "swifttailcc", "available_externally", "external", "weak", "linkonce", "inreg"}
 RET_EXT = {"zeroext": "z", "signext": "s"}
 ABI_SIGS = {"_swift_deletedMethodError": "swift||",                    # no parameters, never returns: every convention agrees
+            "_swift_bridgeObjectRelease_n": "c||ptr,i32",              # optimized ARC can combine multiple releases into one call
             "_swift_getKeyPath": "c|ptr|ptr,ptr"}                      # runtime entry point (pattern, arguments) -> key path
 CORO_RE = re.compile(r"[vi][rM](?:TW|Tj)?$")                           # read / modify accessor of a var or subscript (yield-once)
 

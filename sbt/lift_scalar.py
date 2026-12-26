@@ -294,6 +294,7 @@ def lift_sysreg(ins: Any, m: str, ops: list) -> str:
     if name in ("rndr", "rndrrs") and m == "mrs":
         return "{ uint64_t _v; int _ok=s_rdrand(&_v); %s c->NF=0; c->ZF=!_ok; c->CF=0; c->VF=0; }" % wr(k, i, 64, "_v")
     if name in ("cntpct_el0", "cntvct_el0") and m == "mrs": return wr(k, i, 64, "s_cntpct()")
+    if name == "cntfrq_el0" and m == "mrs": return wr(k, i, 64, "24000000ULL")
     raise NotImplementedError("sysreg %s %s" % (m, name))
 
 def lift_ordered(ins: Any, m: str, ops: list) -> str:

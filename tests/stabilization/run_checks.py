@@ -4,7 +4,7 @@ Run with sbtenv/bin/python tests/stabilization/run_checks.py."""
 # imports and constants
 ###############
 from __future__ import annotations
-import concurrent.futures, contextlib, io, struct, subprocess, sys, tempfile
+import concurrent.futures, contextlib, io, os, struct, subprocess, sys, tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +15,7 @@ import cases_fp16  # noqa: E402
 import macho  # noqa: E402
 import gate  # noqa: E402
 import gdyld  # noqa: E402
+import native_link  # noqa: E402
 import bundle_paths  # noqa: E402
 import gswift  # noqa: E402
 import recompile  # noqa: E402
@@ -54,6 +55,8 @@ def cross_chunk(tmp: Path) -> None:
 void load(CPU*); void store(CPU*);
 int main(void) {
     CPU state={0}, *c=&state;
+    """ + lift(0xD53BE003) + """
+    if (c->X[3]!=24000000) return 3;
     uint64_t value=10;
     c->X[0]=(uintptr_t)&value;
     load(c); c->X[1]++; store(c);
@@ -73,6 +76,37 @@ int main(void) {
         objects.append(cmd[-1])
     exe = tmp / "exclusive"
     subprocess.run(["clang++", "-arch", "x86_64", *objects, "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+def darwin_thread_self(tmp: Path) -> None:
+    """Compare Darwin's inline thread lookup on two threads and reject escaping TSD pointers."""
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    md.detail = True
+    raw = struct.pack("<4I", 0xd53bd068, 0x927df108, 0xf9400108, 0xd65f03c0)
+    insns = list(md.disasm(raw, 0x1000))
+    lifted, unsupported, *_ = recompile.lift_function(insns, set(), "thread_self")
+    assert not unsupported and "%%gs:0" in lifted
+    for entry in (0x1004, 0x1008):
+        assert recompile.lift_function(insns, set(), "resume", [entry])[1]
+    for word in (0xf9400100, 0xf9400508):
+        other = list(md.disasm(raw[:8] + struct.pack("<I", word) + raw[12:], 0x1000))
+        assert recompile.lift_function(other, set(), "escape")[1]
+    src = tmp / "thread_self.c"
+    src.write_text(recompile.C_PRELUDE + lifted + """
+#include <pthread.h>
+static void *verify(void *unused) {
+    CPU c={0};
+    thread_self(&c);
+    return (void *)(uintptr_t)(c.X[8] != (uintptr_t)pthread_self());
+}
+int main(void) {
+    pthread_t t;
+    void *result=NULL;
+    return verify(NULL)!=NULL || pthread_create(&t,NULL,verify,NULL) || pthread_join(t,&result) || result!=NULL;
+}
+""")
+    exe = tmp / "thread_self"
+    subprocess.run(["clang", "-arch", "x86_64", *gdyld.CHUNK_CFLAGS, str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
 def objc_header_scan(tmp: Path) -> None:
@@ -165,6 +199,16 @@ def cache_dependencies(tmp: Path) -> None:
 
 def checks(tmp: Path) -> None:
     """Run regressions in an isolated directory."""
+    objects = [tmp / n for n in ("image0_0.cc.o", "image1_t.c.o", "image0_1.cc.o", "image1_0_eh.cpp.o", "host.cpp.o")]
+    for obj in objects: obj.write_bytes(b"a")
+    parts = native_link.groups(list(map(str, objects)), limit=2)
+    assert parts == [{0: [str(objects[0]), str(objects[2])]}, {1: [str(objects[1]), str(objects[3])]}]
+    link = ["clang++", "-arch", "x86_64", *map(str, objects), "-o", str(tmp / "translated")]
+    overflow = SimpleNamespace(returncode=1, stderr="32-bit RIP-relative reference out of range", secs=1, rss=1)
+    ok = SimpleNamespace(returncode=0, stderr="", secs=1, rss=1)
+    with patch.dict(os.environ, GDYLD_LINK_MODE="auto"), patch.object(gdyld, "run_timed", side_effect=[overflow, ok, ok, ok]):
+        err, stats = gdyld.link_objects(str(tmp), [], link)
+        assert not err and [s[0] for s in stats] == ["link-before-split", "gd_loader.c.o", "RecaskCode0.dylib", "link"]
     assert gate_status([("x", "FAIL"), ("x", "PASS")]) == 1
     assert gate_status([("x", "PASS")]) == 0
     for old in ("LIMIT", "LIMIT-FIXED"):
@@ -177,7 +221,8 @@ def checks(tmp: Path) -> None:
     assert macho.uleb(b"\xff" * 9 + b"\x01", 0)[0] == 2**64 - 1
     rejected(gdyld.export_trie, {"exports_lc": (0, 5), "data": b"\x00\x01x\x00\x00"})
     rejected(gdyld.export_trie, {"exports_lc": (0, 2), "data": b"\x00"})
-    for arg, msg in (("missing_bed", b"unknown beds"), ("--typo", b"unknown option"), ("--jobs=0", b"positive integer")):
+    for arg, msg in (("missing_bed", b"unknown beds"), ("--typo", b"unknown option"), ("--jobs=0", b"positive integer"),
+                     ("--max-seconds=nan", b"finite"), ("--max-seconds=0", b"positive")):
         p = subprocess.run([sys.executable, str(ROOT / "tools/run_beds.py"), "--log=" + str(tmp), arg, "static"], capture_output=True)
         assert p.returncode != 0 and msg in p.stderr
     with patch.object(gdyld, "run_timed", return_value=SimpleNamespace(returncode=1, stderr="", secs=0, rss=0)):
@@ -235,6 +280,7 @@ def checks(tmp: Path) -> None:
     subprocess.run([str(exe)], check=True)
     leaf_dispatch(tmp)
     cross_chunk(tmp)
+    darwin_thread_self(tmp)
     subprocess.run([sys.executable, str(Path(__file__).with_name("run_i8mm.py"))], check=True)
     subprocess.run([sys.executable, str(Path(__file__).with_name("run_incremental.py"))], check=True)
     objc_header_scan(tmp)

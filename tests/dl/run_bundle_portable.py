@@ -36,6 +36,7 @@ DEMO_SRC = r"""
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -61,6 +62,10 @@ static double fp16_check(int n) {
 }
 
 int main(void) {
+  jmp_buf back;
+  int resumed = setjmp(back);
+  if (!resumed) longjmp(back, 17);
+  if (resumed != 17) return 13;
   printf("main_start\n"); fflush(stdout);
   char buf[PATH_MAX]; uint32_t sz = sizeof buf;
   if (_NSGetExecutablePath(buf, &sz) != 0) { printf("NSGetExecutablePath failed\n"); return 2; }
@@ -155,7 +160,7 @@ def test_bundle_portable(tmp: str) -> list[tuple[str, str]]:
 
     work_dir = os.path.join(tmp, "work")
     built_app = os.path.join(tmp, "built", "Demo-x86_64.app")
-    pkg = run([PY, os.path.join(ROOT, "tools", "bundle_app.py"), orig_app, built_app, "--work=" + work_dir])
+    pkg = run(["/usr/bin/env", "GDYLD_LINK_MODE=split", PY, os.path.join(ROOT, "tools", "bundle_app.py"), orig_app, built_app, "--work=" + work_dir])
     rows.append(verdict("bundle_app_build", pkg.returncode == 0 and "plugins: 2" in pkg.stdout,
                         "exit=%d out=%r err=%r" % (pkg.returncode, pkg.stdout.strip(), pkg.stderr.strip())))
     if pkg.returncode != 0: return rows
@@ -167,6 +172,12 @@ def test_bundle_portable(tmp: str) -> list[tuple[str, str]]:
     rows.append(verdict("reject_guard_change", unsafe.returncode != 0 and not os.path.exists(copy), unsafe.stderr))
     repacked = run(reuse)
     rows.append(verdict("repack", repacked.returncode == 0 and "plugins: 2" in repacked.stdout, repacked.stderr))
+    library = os.path.join(copy, "Contents", "MacOS", "RecaskCode0.dylib")
+    rows.append(verdict("split_code_copied", os.path.isfile(library), library))
+    if os.path.isfile(library):
+        os.rename(library, library + ".missing")
+        missing = run([os.path.join(copy, "Contents", "MacOS", "Demo")])
+        rows.append(verdict("missing_code_refused", missing.returncode == 70 and "RecaskCode0" in missing.stderr, missing.stderr[:200]))
     with open(os.path.join(saved, "image0.bin"), "ab") as f: f.write(b"X")
     altered = run([*reuse[:3], copy + ".other.app", reuse[-1]])
     rows.append(verdict("reject_altered_build", altered.returncode != 0 and "changed" in altered.stderr, altered.stderr))

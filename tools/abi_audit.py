@@ -70,7 +70,7 @@ def prototypes(headers: list[str], target: str, names: set[str]) -> dict[str, tu
             out[c.spelling] = (shape(c.type.get_result()), tuple(shape(a) for a in c.type.argument_types()))
     return out
 
-def differences(a: dict, x: dict) -> list[str]:
+def differences(a: dict, x: dict, double_routes: set[str]) -> list[str]:
     """One line per function whose arm64 and x86_64 views differ: the first differing position and both views."""
     rows = []
     for n in sorted(set(a) & set(x)):
@@ -78,7 +78,7 @@ def differences(a: dict, x: dict) -> list[str]:
         pa, px = (a[n][0],) + a[n][1], (x[n][0],) + x[n][1]
         i = next(i for i in range(max(len(pa), len(px))) if i >= len(pa) or i >= len(px) or pa[i] != px[i])
         where = "result" if i == 0 else "param %d" % (i - 1)
-        routed = "_" + n in gdyld.ABI_ROUTE or "_" + n in gdyld.HEAP_ROUTE
+        routed = "_" + n in gdyld.ABI_ROUTE or "_" + n in gdyld.HEAP_ROUTE or "_" + n in double_routes
         rows.append("%-8s %-40s %-9s arm64 %s | x86_64 %s" % ("ROUTED" if routed else "OPEN", n, where,
                                                              str(pa[i] if i < len(pa) else None)[:150], str(px[i] if i < len(px) else None)[:150]))
     return rows
@@ -89,7 +89,9 @@ def differences(a: dict, x: dict) -> list[str]:
 HEADERS = host_headers(BUILD)
 NAMES = imported(CLASSES)
 VIEWS = {a: prototypes(HEADERS, t, NAMES) for a, t in TARGETS.items()}
-ROWS = differences(VIEWS["arm64"], VIEWS["x86_64"])
+with open(CLASSES) as _file:
+    DOUBLE_ROUTES = set(json.load(_file).get("long-double-as-double", []))
+ROWS = differences(VIEWS["arm64"], VIEWS["x86_64"], DOUBLE_ROUTES)
 for _r in ROWS: print(_r)
 print("summary: %d headers, %d audited imports, %d declared for both targets, %d differ (%d open)" % (
     len(HEADERS), len(NAMES), len(set(VIEWS["arm64"]) & set(VIEWS["x86_64"])), len(ROWS), sum(r.startswith("OPEN") for r in ROWS)))

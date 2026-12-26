@@ -12,6 +12,7 @@ from typing import Any
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 import gdyld_load as loader
 import recompile
+from build_progress import track
 
 SCHEMA = "recask.sites.v1"
 MARKER = re.compile(rb"unsupported\(c, 0x([0-9a-f]+)ULL\);")
@@ -88,14 +89,20 @@ def probe(md: Cs, word: bytes, addr: int) -> tuple[str, str, str]:
         return "unsupported", ins.mnemonic, str(exc)
     return "lifted", ins.mnemonic, ""
 
+@functools.lru_cache(maxsize=1)
+def decoder() -> Cs:
+    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    md.detail = True
+    return md
+
+@functools.lru_cache(maxsize=131072)
+def classify(word: bytes) -> tuple[str, str, str]:
+    """Reuse address-independent form classifications across blocks in a scan worker."""
+    return probe(decoder(), word, 0)
+
 def scan_block(task: tuple[int, int, bytes]) -> tuple[dict, list]:
     """Probe distinct instruction words within a bounded block and retain every suspect address."""
     k, start, data = task
-    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    md.detail = True
-    @functools.lru_cache(maxsize=65536)
-    def classify(word: bytes) -> tuple[str, str, str]:
-        return probe(md, word, 0)
     counts: Counter[str] = Counter()
     sites = []
     for i, (word,) in enumerate(struct.iter_unpack("4s", data)):
@@ -112,7 +119,8 @@ def scan(images: list, jobs: int) -> dict:
     blocks = ((k, addr + i, img["data"][off+i:off+min(size, i+262144)]) for k, img in enumerate(images)
               for addr, size, off in loader.code_sections(img) for i in range(0, size, 262144))
     with concurrent.futures.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("fork")) as pool:
-        for tally, records in pool.map(scan_block, blocks):
+        total = sum((n + 262143) // 262144 for img in images for _, n, _ in loader.code_sections(img))
+        for tally, records in track("Screening code blocks", pool.map(scan_block, blocks), total):
             counts.update(tally)
             sites.extend(records)
     if not counts: raise ValueError("no instruction words found")

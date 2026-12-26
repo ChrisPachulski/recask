@@ -29,7 +29,7 @@ SVE_ONLY = {"addvl","addpl", "rdvl", "cntb", "cnth", "cntw", "cntd", "incb", "in
             "decw", "decd", "ptrue", "ptrues", "pfalse", "setffr", "rdffr", "wrffr", "smstart", "smstop", "zero"}
 SCALAR_FAMILIES = {"add", "sub", "adds", "subs", "cmp", "cmn", "adc", "sbc", "adcs", "sbcs", "neg", "negs", "and", "orr", "eor",
                    "ands", "tst", "bic", "orn", "eon", "mvn", "bics", "lsl", "lsr", "asr", "ror", "lslv", "lsrv", "asrv", "rorv",
-                   "sbfm", "ubfm", "bfm", "sbfiz", "sbfx", "ubfiz", "ubfx", "bfi", "bfxil", "sxtb", "sxth", "sxtw", "uxtb", "uxth",
+                   "sbfm", "ubfm", "bfm", "sbfiz", "sbfx", "ubfiz", "ubfx", "bfi", "bfc", "bfxil", "sxtb", "sxth", "sxtw", "uxtb", "uxth",
                    "extr", "mul", "madd", "msub", "mneg", "smull", "umull", "smulh", "umulh", "smaddl", "umaddl", "smsubl",
                    "umsubl", "udiv", "sdiv", "csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg", "clz",
                    "rbit", "rev", "rev16", "rev32", "cls"}                 # integer-register families of lift()
@@ -187,7 +187,7 @@ def lift(ins: Any, fstarts: set, calls: set) -> str:
         return lift_logic(ins, base_m, ops, R)
     if base_m in ("lsl", "lsr", "asr", "ror", "lslv", "lsrv", "asrv", "rorv"):
         return lift_shift(ins, base_m, ops, R)
-    if base_m in ("sbfm", "ubfm", "bfm", "sbfiz", "sbfx", "ubfiz", "ubfx", "bfi", "bfxil",
+    if base_m in ("sbfm", "ubfm", "bfm", "sbfiz", "sbfx", "ubfiz", "ubfx", "bfi", "bfc", "bfxil",
                   "sxtb", "sxth", "sxtw", "uxtb", "uxth", "extr"):
         return lift_bitfield(ins, base_m, ops, R)
     if base_m in ("mul", "madd", "msub", "mneg", "smull", "umull", "smulh", "umulh",
@@ -311,6 +311,9 @@ def lift_shift(ins: Any, m: str, ops: list, R: Any) -> str:
 
 def lift_bitfield(ins: Any, m: str, ops: list, R: Any) -> str:
     dk, di, dw = R(0)
+    if m == "bfc":
+        keep = ((1 << dw) - 1) ^ (((1 << ops[2].imm) - 1) << ops[1].imm)
+        return wr(dk, di, dw, "(%s & 0x%xULL)" % (rd(dk, di, dw), keep))
     ka, ia, _ = reg_parts(ins.reg_name(ops[1].reg)); a = rd(ka, ia, dw)
     if m in ("sxtb", "sxth", "sxtw", "uxtb", "uxth"):
         sw = {"sxtb": 8, "sxth": 16, "sxtw": 32, "uxtb": 8, "uxth": 16}[m]
@@ -617,6 +620,20 @@ def nan_groups(body: list[tuple[int, str]], insns: list, joins: set) -> tuple[li
         for n, t in zip(run, fast): out[code[n]] = (n, "  " + t)
     return out, saved
 
+def darwin_self_read(insns: list, n: int, joins: set) -> int | None:
+    """Recognize a non-escaping Darwin TSD slot-zero load with no entry into its interior."""
+    if n + 2 >= len(insns): return None
+    first, mask, load = insns[n:n+3]
+    if mask.address != first.address + 4 or load.address != first.address + 8: return None
+    if mask.address in joins or load.address in joins: return None
+    word = int.from_bytes(first.bytes, "little")
+    rd_index = word & 31
+    if word & ~31 != 0xd53bd060 or rd_index == 31: return None
+    pair = rd_index << 5 | rd_index
+    if int.from_bytes(mask.bytes, "little") != 0x927df000 | pair: return None
+    if int.from_bytes(load.bytes, "little") != 0xf9400000 | pair: return None
+    return rd_index
+
 def lift_function(insns: list, fstarts: set, cname: str, resume: list | None = None,
                   read: Any = None, inside: bool = True, regs: bool = True, stubs: dict | None = None,
                   ic: bool = False, msg: dict | None = None, abi: bool = False, noret: frozenset = frozenset()) -> tuple[str, list, set, str]:
@@ -642,6 +659,7 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
     reached, brs, fallback = reach(insns, [insns[0].address] + list(resume or []), read, inside, refs)
     joins = jump_edges(insns) | set(resume or []) | {t for _k, ts in brs.values() for t in ts}   # where another path may enter
     call_joins = joins | {i.address + 4 for i in insns if i.mnemonic in ("bl", "blr")}
+    self_end = -1
     fz, fused = None, False                                            # flag_capture state reaching this instruction on its one path
     pos = {ins.address: n for n, ins in enumerate(insns)}
     jtab = {} if fallback else {jl: (pos[a], tg) for a, (kd, tg) in brs.items() if kd in ("table", "label")
@@ -668,7 +686,14 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
                                                                        # switches on it (a table read_vm read is never written)
             k, i, w = reg_parts(ins.reg_name(ins.operands[1].mem.index)); body.append((n, "  gd_jx = %s;" % rd(k, i, w)))
         try:
-            if bm == "ret":
+            if n <= self_end:
+                body.append((n, "  ;"))
+            elif bm == "mrs" and not fallback and (slot := darwin_self_read(insns, n, joins)) is not None:
+                # Darwin stores pthread_self in TSD slot zero, addressed through GS on Intel.
+                body.append((n, '  { uint64_t _self; __asm__ volatile("movq %%gs:0,%0" : "=r"(_self) :: "memory"); '
+                             + wr("x", slot, 64, "_self") + ' }'))
+                self_end = n + 2
+            elif bm == "ret":
                 body.append((n, "  return;"))
             elif ins.mnemonic == "b" and ins.operands and ins.operands[0].type == ARM64_OP_IMM:
                 tgt = ins.operands[0].imm

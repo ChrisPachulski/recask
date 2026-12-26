@@ -83,6 +83,7 @@ The compiler receives inline import addresses only for the stubs referenced in t
 Images with full register synchronization omit the inactive register masks from that header.
 `compile_stats.json` records each compile's seconds and peak memory.
 `host_link_cmds.json` keeps the `host.cpp` compile and link commands, which `tools/relink_host.py` reruns after a change to the host runtime headers.
+For an out-of-range x86-64 link, [split linking](incremental.md#large-intel-links) keeps each guest image's direct calls in one library. The main executable still owns the import slots, thread-local reservation and dispatch cache. A generated loader resolves each image's lookup functions once, after guest memory has been reserved. The libraries export the shared exception type information so a non-local transfer can cross the native library boundary.
 A host dylib that the program loads through `@loader_path` or `@executable_path` gets a link inside the output directory. Recask rejects paths that traverse a parent, cross a symlinked directory or collide with another entry. A link to the same target can be reused.
 A guest-host incompatibility found by the host link raises `LookupError` with the message `gdyld link: ...`.
 
