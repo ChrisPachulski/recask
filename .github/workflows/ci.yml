@@ -24,7 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [instructions, verification, runtime, ubsan, tsan]
+        # Put the longest groups first when fewer than five Intel slots are free.
+        group: [runtime, verification, ubsan, tsan, instructions]
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
@@ -62,6 +63,10 @@ jobs:
       - name: Build guest C++ runtime
         if: steps.sdk.outcome == 'success' && steps.cache-guestrt.outputs.cache-hit != 'true'
         run: guestrt/build.sh
+
+      - name: Prepare the shared Swift database before concurrent translations
+        if: matrix.group == 'runtime'
+        run: PYTHONPATH=sbt sbtenv/bin/python -c 'import gswift; gswift.sigdb()'
 
       - name: Fast checks
         if: matrix.group != 'ubsan' && matrix.group != 'tsan'
