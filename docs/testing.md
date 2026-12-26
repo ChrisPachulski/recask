@@ -1,7 +1,8 @@
 # Testing
 
 Most tests are differential: a translation is right when it behaves like a reference.
-For whole programs the reference is the same source built natively for x86-64; for single instructions and short snippets it is the Unicorn emulator running the arm64 code.
+For whole programs the reference is the same source built natively for x86-64. Most instruction tests use Unicorn to run the arm64 code.
+Unicorn 2.1.4 traps on FEAT_I8MM, so the stabilization bed runs `tests/stabilization/run_i8mm.py` against an integer reference. It checks all 41 NEON byte dot-product and matrix-multiply forms with five register overlap patterns, individually and in sequence.
 
 ## Before you run them
 

@@ -99,6 +99,8 @@ NARROW = {"xtn": ("{x}", "u"), "shrn": ("{x}>>{N}", "u"), "rshrn": ("((uint64_t)
           "rsubhn": ("((uint64_t){x}-{y}+(1ULL<<({H}-1)))>>{H}", "u"),
           "addhn": ("({x}+{y})>>{H}", "u"), "subhn": ("({x}-{y})>>{H}", "u")}
 ADDLP = {"uaddlp": ("u", False), "saddlp": ("s", False), "uadalp": ("u", True), "sadalp": ("s", True)}
+DOT = {"sdot": ("s", "s"), "udot": ("u", "u"), "usdot": ("u", "s"), "sudot": ("s", "u")}
+MMLA = {"smmla": ("s", "s"), "ummla": ("u", "u"), "usmmla": ("u", "s")}
 FREDUCE = {"fmaxnmv": "fmaxnm", "fminnmv": "fminnm", "fmaxv": "fmax", "fminv": "fmin"}
 CRYPTO = {"sha1c": "n_sha1hash({d},{ns},{m},0)", "sha1p": "n_sha1hash({d},{ns},{m},1)", "sha1m": "n_sha1hash({d},{ns},{m},2)",
           "sha1h": "n_sha1h({ns})", "sha1su0": "n_sha1su0({d},{n},{m})", "sha1su1": "n_sha1su1({d},{n})",
@@ -503,13 +505,15 @@ def lift_reduce(ins: object, m: str, ops: list) -> str:
     return finish([("a", a[1])], "{0}", body, ed, d[1])
 
 def lift_dot(ins: object, m: str, ops: list) -> str:
-    """udot/sdot by vector or by element: 32-bit lane += sum of four byte products."""
+    """Accumulate four byte products per dot or eight per row/column pair, modulo 2^32."""
     d, a, b = vinfo(ins, ops[0]), vinfo(ins, ops[1]), vinfo(ins, ops[2])
-    t = "s" if m == "sdot" else "u"
+    matrix = m in MMLA
+    ta, tb = MMLA[m] if matrix else DOT[m]
+    width = 8 if matrix else 4
     body = []
     for i in range(d[3]):
-        bi = b[4] if b[4] >= 0 else i
-        terms = "+".join("%s*%s" % (el("_a", 8, 4 * i + k, t), el("_b", 8, 4 * bi + k, t)) for k in range(4))
+        ai, bi = divmod(i, 2) if matrix else (i, b[4] if b[4] >= 0 else i)
+        terms = "+".join("%s*%s" % (el("_a", 8, width * ai + k, ta), el("_b", 8, width * bi + k, tb)) for k in range(width))
         body.append("_r.u32[%d]=_d.u32[%d]+(uint32_t)(%s);" % (i, i, terms))
     return finish([("a", a[1]), ("b", b[1]), ("d", d[1])], "{0}", body, wbits(d), d[1])
 
@@ -629,7 +633,7 @@ DISPATCH = {**{k: lift_elem for k in ELEM}, "orr": lift_imm_or_elem, "bic": lift
             **{k: lift_perm for k in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "ext", "rev16", "rev32", "rev64")},
             "tbl": lift_tbl, "tbx": lift_tbl, "addp": lift_reduce, "faddp": lift_reduce,
             **{k: lift_reduce for k in ("addv", "uaddlv", "saddlv", "umaxv", "uminv", "smaxv", "sminv")},
-            "udot": lift_dot, "sdot": lift_dot, "movi": lift_modimm, "mvni": lift_modimm, "fmov": lift_fmov,
+            **{k: lift_dot for k in (*DOT, *MMLA)}, "movi": lift_modimm, "mvni": lift_modimm, "fmov": lift_fmov,
             **{k: lift_lane for k in ("dup", "mov", "ins", "umov", "smov")},
             **{k: lift_mem for k in ("ld1", "ld2", "ld3", "ld4", "ld1r", "ld2r", "ld3r", "ld4r", "st1", "st2", "st3", "st4")},
             **{k: lift_aes for k in AES_OP}, "pmull": lift_pmull, "pmull2": lift_pmull,

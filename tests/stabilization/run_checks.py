@@ -235,6 +235,7 @@ def checks(tmp: Path) -> None:
     subprocess.run([str(exe)], check=True)
     leaf_dispatch(tmp)
     cross_chunk(tmp)
+    subprocess.run([sys.executable, str(Path(__file__).with_name("run_i8mm.py"))], check=True)
     objc_header_scan(tmp)
     swift_cache(tmp)
 
