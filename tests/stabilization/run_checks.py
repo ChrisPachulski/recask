@@ -112,6 +112,12 @@ int main(void) {
 def objc_header_scan(tmp: Path) -> None:
     """Scan original ObjC headers before adding generated C declarations for the host."""
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    api = tmp / "Declarations.h"
+    api.write_text('extern "C" { int available(int); void removed(void) __attribute__((unavailable)); '
+                   'extern int old_value __attribute__((unavailable)); }\n')
+    types, unavailable = gdyld.header_facts(sdk, [str(api)])
+    assert types["available"] == "int (int)" and "removed" in types
+    assert unavailable == {"removed", "old_value"}
     header = tmp / "Vectors.h"
     header.write_text("typedef float V __attribute__((ext_vector_type(4)));\n"
                       "typedef struct { V v; } Box;\n@interface Probe\n- (Box)vectorBox;\n@end\n")
@@ -291,6 +297,7 @@ def checks(tmp: Path) -> None:
     darwin_thread_self(tmp)
     subprocess.run([sys.executable, str(Path(__file__).with_name("run_i8mm.py"))], check=True)
     subprocess.run([sys.executable, str(Path(__file__).with_name("run_incremental.py"))], check=True)
+    subprocess.run([sys.executable, str(ROOT / "tests/perf/check_perf_gate.py")], check=True)
     objc_header_scan(tmp)
     swift_cache(tmp)
 

@@ -154,8 +154,8 @@ def c_view_header(sdk: str, headers: list, wanted: set, defines: list) -> list:
         open(out + ".tmp%d" % os.getpid(), "w").write(body); os.replace(out + ".tmp%d" % os.getpid(), out)
     return [out]
 
-def c_prototypes(sdk: str, headers: list) -> dict[str, str]:
-    """C function name -> type spelling as the umbrella headers declare it (libclang, C++ view without libc++). A V8 build's host TU includes libc++, whose C wrapper headers overload some C names (sqrt, abs, memchr), so its bridges select the C declaration by this type."""
+def header_facts(sdk: str, headers: list) -> tuple[dict[str, str], set[str]]:
+    """Collect C prototypes and unavailable functions or data from one Objective-C++ translation unit."""
     import clang.cindex as ci
     src = "".join("#include <%s>\n" % h for h in headers) + EXTRA_DECLS
     res = run([CLANG, "-print-resource-dir"]).stdout.strip()
@@ -163,28 +163,25 @@ def c_prototypes(sdk: str, headers: list) -> dict[str, str]:
                                                      "-resource-dir", res], unsaved_files=[("protos.cpp", src)],
                                  options=ci.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
     out: dict[str, str] = {}
-    todo = list(tu.cursor.get_children())
-    while todo:
-        c = todo.pop(0)
-        if c.kind == ci.CursorKind.LINKAGE_SPEC: todo = list(c.get_children()) + todo
-        elif c.kind == ci.CursorKind.FUNCTION_DECL: out.setdefault(c.spelling, NORETURN_RE.sub("", c.type.spelling))
-    return out
-
-def unavailable_names(sdk: str, headers: list) -> set[str]:
-    """C names (functions, extern data) the headers mark unavailable on macOS (API_UNAVAILABLE(macos)): bound by name at start, never through their declaration."""
-    import clang.cindex as ci
-    src = "".join("#include <%s>\n" % h for h in headers) + EXTRA_DECLS
-    res = run([CLANG, "-print-resource-dir"]).stdout.strip()
-    tu = ci.Index.create().parse("unavail.cpp", args=["-x", HOST_LANG, "-std=c++17", "-nostdinc++", "-isysroot", sdk, "-target", "x86_64-apple-macos11",
-                                                      "-resource-dir", res], unsaved_files=[("unavail.cpp", src)],
-                                 options=ci.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
-    out, todo = set(), list(tu.cursor.get_children())
+    gone: set[str] = set()
+    todo = list(tu.cursor.get_children())[::-1]
     while todo:
         c = todo.pop()
-        if c.kind == ci.CursorKind.LINKAGE_SPEC: todo += list(c.get_children())
-        elif c.kind in (ci.CursorKind.FUNCTION_DECL, ci.CursorKind.VAR_DECL) and c.availability == ci.AvailabilityKind.NOT_AVAILABLE:
-            out.add(c.spelling)
-    return out
+        if c.kind == ci.CursorKind.LINKAGE_SPEC:
+            todo.extend(reversed(list(c.get_children())))
+        elif c.kind in (ci.CursorKind.FUNCTION_DECL, ci.CursorKind.VAR_DECL):
+            if c.kind == ci.CursorKind.FUNCTION_DECL:
+                out.setdefault(c.spelling, NORETURN_RE.sub("", c.type.spelling))
+            if c.availability == ci.AvailabilityKind.NOT_AVAILABLE: gone.add(c.spelling)
+    return out, gone
+
+def c_prototypes(sdk: str, headers: list) -> dict[str, str]:
+    """C function type spellings for tools that only need the declaration map."""
+    return header_facts(sdk, headers)[0]
+
+def unavailable_names(sdk: str, headers: list) -> set[str]:
+    """Function and data declarations unavailable on macOS."""
+    return header_facts(sdk, headers)[1]
 
 def method_variadic(m: Any, owner: str, cmeth: int) -> tuple | None:
     """(class, selector, class method?, VK kind, format index, va_list index) of a variadic or va_list ObjC method cursor, else None; indexes count parameters from 1."""

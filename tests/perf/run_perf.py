@@ -1,12 +1,12 @@
 """Speed bed for translated code: builds every tests/perf benchmark at -O2 for x86_64 (native) and arm64, translates the
 arm64 build with sbt/gdyld.py, checks that the translated stdout equals the native one, times the kernel (PERF_NS on
-stderr) RUNS times on each side, prints median, spread and slowdown per benchmark (plus the ratio to results/baseline.json
-when present) and saves results/<git label>.json."""
+stderr) RUNS times on each side, prints median, spread and slowdown per benchmark and saves a unique JSON report.
+Exit nonzero for incorrect output, an invalid timing, a failed build or an exceeded budget."""
 ###############
 # imports and constants
 ###############
 from __future__ import annotations
-import hashlib, json, math, os, statistics, subprocess, sys, time
+import argparse, hashlib, json, math, os, platform, statistics, subprocess, sys, time
 
 PERF = os.path.dirname(os.path.abspath(__file__))
 LANE = os.path.dirname(os.path.dirname(PERF))
@@ -22,7 +22,6 @@ BENCH = ["b01_int.c", "b02_nbody.c", "b03_spectral.c", "b04_matmul.c", "b05_vecm
          "b08_sort.cpp", "b09_umap.cpp", "b10_string.cpp", "b11_vcall.cpp", "b12_libc.c", "b13_exc.cpp", "b14_threads.cpp",
          "b15_objc.m", "b16_calls.c", "b17_interp.c", "b18_alias.c"]
 EXTRA_FLAGS = {"b18_alias.c": ["-fno-strict-aliasing"]}               # source-level aliasing made legal on both arches
-ONLY: tuple = ()                                                       # empty: every benchmark
 PERF_RE = "PERF_NS "
 
 ###############
@@ -51,19 +50,27 @@ def build(src: str, arch: str, sdk: str) -> tuple[str, str]:
 
 def timed_run(exe: str) -> tuple[str, float, float, str]:
     """(stdout + exit line, kernel seconds from PERF_NS or nan, process wall seconds, stderr tail) of one run."""
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         r = run([exe], cwd=os.path.dirname(exe), timeout=RUN_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return "TIMEOUT\n", math.nan, time.time() - t0, "timeout"
-    wall = time.time() - t0
-    ns = [int(ln.split()[1]) for ln in r.stderr.splitlines() if ln.startswith(PERF_RE)]
-    return r.stdout + "EXIT %d\n" % r.returncode, (ns[-1] / 1e9 if ns else math.nan), wall, r.stderr.strip()[-400:]
+        return "TIMEOUT\n", math.nan, time.monotonic() - t0, "timeout"
+    wall = time.monotonic() - t0
+    ns = [ln[len(PERF_RE):] for ln in r.stderr.splitlines() if ln.startswith(PERF_RE)]
+    elapsed = int(ns[0]) / 1e9 if len(ns) == 1 and ns[0].isdecimal() else math.nan
+    return r.stdout + "EXIT %d\n" % r.returncode, elapsed, wall, r.stderr.strip()[-400:]
 
-def series(exe: str, n: int) -> dict:
-    """One untimed warm-up run (a new binary's first launches are slow), then n runs: outputs seen, kernel and wall seconds lists, last stderr."""
-    rs = [timed_run(exe) for _ in range(n + 1)][1:]
-    return {"outs": sorted({r[0] for r in rs}), "kernel": [r[1] for r in rs], "wall": [r[2] for r in rs], "err": rs[-1][3]}
+def series(native: str, translated: str, n: int) -> tuple[dict, dict]:
+    """Validate warmups too. Alternate order to distribute load and thermal drift."""
+    sides = (native, translated)
+    samples: dict[str, list] = {exe: [] for exe in sides}
+    for i in range(n + 1):
+        for exe in (sides if i % 2 else sides[::-1]):
+            samples[exe].append(timed_run(exe))
+    def collect(rs: list) -> dict:
+        return {"outs": sorted({r[0] for r in rs}), "kernel": [r[1] for r in rs[1:]], "wall": [r[2] for r in rs[1:]],
+                "err": rs[-1][3], "valid": all(math.isfinite(r[1]) and r[1] > 0 for r in rs)}
+    return collect(samples[native]), collect(samples[translated])
 
 def spread(xs: list[float]) -> float:
     """(max - min) / median, as a fraction."""
@@ -81,23 +88,25 @@ def bench(src: str, sdk: str) -> dict:
     name = os.path.splitext(src)[0]
     (nexe, nerr), (aexe, aerr) = build(src, "x86_64", sdk), build(src, "arm64", sdk)
     if nerr or aerr: return {"name": name, "status": "BUILD FAIL: " + (nerr or aerr)}
-    nat = series(nexe, RUNS)
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         res = gdyld.translate(aexe, os.path.join(BUILD, "gdyld", name), sdk)
     except (OSError, ValueError, LookupError, NotImplementedError, RuntimeError, MemoryError) as e:
         return {"name": name, "status": "TRANSLATE BLOCKED: %s: %s" % (type(e).__name__, str(e)[:300])}
     if res["error"]: return {"name": name, "status": "TRANSLATED BUILD FAIL: " + res["error"][-400:]}
-    secs = time.time() - t0
-    tr = series(res["exe"], RUNS)
-    ok = len(nat["outs"]) == 1 and tr["outs"] == nat["outs"] and "EXIT 0" in nat["outs"][0]
+    secs = time.monotonic() - t0
+    nat, tr = series(nexe, res["exe"], RUNS)
+    if not nat["valid"] or not tr["valid"]:
+        return {"name": name, "status": "INVALID TIMING", "error": [nat["err"], tr["err"]]}
+    ok = len(nat["outs"]) == 1 and tr["outs"] == nat["outs"] and nat["outs"][0].endswith("EXIT 0\n")
     return {"name": name, "status": "MATCH" if ok else "DIFF", "native": nat, "translated": tr, "translate_secs": secs,
-            "exe_mb": os.path.getsize(res["exe"]) / 2 ** 20,
+            "exe_mb": (os.path.getsize(res["exe"]) + sum(os.path.getsize(os.path.join(os.path.dirname(res["exe"]), lib))
+                       for lib in res.get("libraries", []))) / 2 ** 20,
             "nzcv": [ln for ln in res["report"] if "NZCV" in ln]}
 
 def row(r: dict, base: dict) -> str:
     """One table line: native and translated kernel medians (ms) with spread, slowdown, ratio to the baseline run."""
-    if "native" not in r: return "%-12s %s" % (r["name"], r["status"])
+    if "native" not in r: return "%-12s %s %s" % (r["name"], r["status"], r.get("error", ""))
     nm, tm = statistics.median(r["native"]["kernel"]), statistics.median(r["translated"]["kernel"])
     b = base.get(r["name"])
     vs = "%6.2fx" % (b / tm) if b and tm == tm else "     -"
@@ -107,11 +116,31 @@ def row(r: dict, base: dict) -> str:
         r["name"], r["status"], nm * 1e3, 50 * spread(r["native"]["kernel"]), tm * 1e3, 50 * spread(r["translated"]["kernel"]),
         tm / nm, vs, detail)
 
-def baseline() -> dict:
-    """Benchmark -> translated kernel median (s) of results/baseline.json, {} when absent."""
-    p = os.path.join(RESULTS, "baseline.json")
-    if not os.path.isfile(p): return {}
-    return {r["name"]: statistics.median(r["translated"]["kernel"]) for r in json.load(open(p))["results"] if "translated" in r}
+def workload_id(src: str) -> str:
+    """Fingerprint both halves of a benchmark's source and its extra compiler flags."""
+    h = hashlib.sha256()
+    for name in (src, "perf.h"):
+        with open(os.path.join(PERF, name), "rb") as f: h.update(hashlib.sha256(f.read()).digest())
+    h.update(json.dumps(EXTRA_FLAGS.get(src, [])).encode())
+    return h.hexdigest()
+
+def baseline(path: str, required: dict, environment: dict) -> dict:
+    """Only accept matching workloads with recorded, finite, positive kernel times."""
+    with open(path) as f: previous = json.load(f)
+    if previous.get("passed") is False: raise ValueError("baseline did not pass")
+    if required:
+        if previous.get("passed") is not True or previous.get("environment") != environment:
+            raise ValueError("a regression budget requires a passing report from a matching environment")
+        for name, signature in required.items():
+            if previous.get("workloads", {}).get(name) != signature:
+                raise ValueError("missing or changed workload: " + name)
+    medians: dict[str, float] = {}
+    for r in previous["results"]:
+        if r["status"] != "MATCH" or r["name"] in medians: raise ValueError("invalid baseline verdict or duplicate")
+        times = r["translated"]["kernel"]
+        if not times or not all(0 < t < math.inf for t in times): raise ValueError("invalid baseline timings")
+        medians[r["name"]] = statistics.median(times)
+    return medians
 
 def geomean(results: list[dict]) -> float:
     """Geometric mean of the slowdowns of the matching benchmarks."""
@@ -121,16 +150,54 @@ def geomean(results: list[dict]) -> float:
 ###############
 # run
 ###############
+PARSER = argparse.ArgumentParser(description=__doc__)
+PARSER.add_argument("names", nargs="*")
+PARSER.add_argument("--max-slowdown", type=float, help="maximum translated/native geometric mean")
+PARSER.add_argument("--baseline", type=str, help="prior passing JSON report from the same host and workload")
+PARSER.add_argument("--max-regression", type=float, help="maximum per-kernel increase in percent vs baseline")
+ARGS = PARSER.parse_args()
+if ARGS.max_slowdown is not None and not 0 < ARGS.max_slowdown < math.inf: PARSER.error("expected a finite positive ratio")
+if set(ARGS.names) - {os.path.splitext(src)[0] for src in BENCH}: PARSER.error("unknown benchmark")
+if ARGS.max_regression is not None and not 0 <= ARGS.max_regression < math.inf: PARSER.error("expected a finite nonnegative percentage")
+WORKLOADS = {os.path.splitext(s)[0]: workload_id(s) for s in BENCH if not ARGS.names or os.path.splitext(s)[0] in ARGS.names}
+ENVIRONMENT = {"platform": platform.platform(), "sdk": run(["xcrun", "--show-sdk-build-version"]).stdout.strip(),
+               "compiler": run(["/usr/bin/clang", "--version"]).stdout.strip(), "link_mode": os.environ.get("GDYLD_LINK_MODE", "auto"),
+               "sanitizer": os.environ.get("GDYLD_SANITIZE", ""), "runs": RUNS}
+PREVIOUS = ARGS.baseline or os.path.join(RESULTS, "baseline.json")
+try:
+    BASE = baseline(PREVIOUS, WORKLOADS if ARGS.max_regression is not None else {}, ENVIRONMENT) if ARGS.baseline or os.path.isfile(PREVIOUS) else {}
+except (ValueError, OSError, KeyError, TypeError) as exc: PARSER.error(f"invalid baseline: {exc}")
+if ARGS.max_regression is not None:
+    MISSING = set(ARGS.names or [os.path.splitext(s)[0] for s in BENCH]) - BASE.keys()
+    if MISSING: PARSER.error(f"missing baseline for {sorted(MISSING)}")
 SDK = run(["xcrun", "--show-sdk-path"]).stdout.strip()
 LABEL = label()
-T0 = time.time()
-RES = [bench(s, SDK) for s in BENCH if not ONLY or os.path.splitext(s)[0] in ONLY]
+T0 = time.monotonic()
+RES = []
+for _src in BENCH:
+    if ARGS.names and os.path.splitext(_src)[0] not in ARGS.names: continue
+    print("Checking", _src, flush=True)
+    RES.append(bench(_src, SDK))
+    print(row(RES[-1], BASE), flush=True)
 os.makedirs(RESULTS, exist_ok=True)
-json.dump({"label": LABEL, "runs": RUNS, "results": RES}, open(os.path.join(RESULTS, LABEL + ".json"), "w"), indent=1)
-BASE = baseline()
+MEAN = geomean(RES)
+FAILED = not RES or any(r["status"] != "MATCH" for r in RES)
+REGRESSIONS = [r["name"] for r in RES if ARGS.max_regression is not None and r["status"] == "MATCH"
+               and statistics.median(r["translated"]["kernel"]) > BASE[r["name"]] * (1 + ARGS.max_regression / 100)]
+OVER = bool(REGRESSIONS) or (ARGS.max_slowdown is not None and MEAN > ARGS.max_slowdown)
+DEST = os.path.join(RESULTS, LABEL + ("-partial" if ARGS.names else "") + "-" + str(time.time_ns()) + ".json")
+with open(DEST, "x") as _file:
+    json.dump({"label": LABEL, "runs": RUNS, "results": RES, "environment": ENVIRONMENT, "workloads": WORKLOADS,
+               "max_slowdown": ARGS.max_slowdown, "over_budget": OVER, "passed": not FAILED and not OVER,
+               "baseline": PREVIOUS if BASE else None, "max_regression": ARGS.max_regression, "regressions": REGRESSIONS,
+               "wall_seconds": time.monotonic() - T0,
+               "geomean": None if FAILED else MEAN}, _file, indent=1, allow_nan=False)
+print("Report", DEST)
 print("label %s, %d runs per side, kernel time median (+- half the max-min spread)" % (LABEL, RUNS))
-for r in RES: print(row(r, BASE))
 print("NZCV stored at every call and return (a flag use gdyld could not place) in: %s" % (
     [r["name"] for r in RES if any(ln.endswith("everywhere") for ln in r.get("nzcv", []))] or "none"))
 print("matching %d/%d, geomean slowdown %.2fx, translate secs total %.0f, bed %.0f s" % (
-    sum(r["status"] == "MATCH" for r in RES), len(RES), geomean(RES), sum(r.get("translate_secs", 0) for r in RES), time.time() - T0))
+    sum(r["status"] == "MATCH" for r in RES), len(RES), geomean(RES), sum(r.get("translate_secs", 0) for r in RES), time.monotonic() - T0))
+if REGRESSIONS: print(f"Kernel regressions above {ARGS.max_regression}%: {REGRESSIONS}")
+if ARGS.max_slowdown is not None and MEAN > ARGS.max_slowdown: print(f"Slowdown {MEAN:.3f}x exceeds {ARGS.max_slowdown}x budget")
+sys.exit(1 if FAILED or OVER else 0)

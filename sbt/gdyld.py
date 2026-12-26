@@ -31,7 +31,7 @@ from gdyld_hdr import (BASE_HEADERS as BASE_HEADERS, BUILD_JOBS, CLANG, CLANGXX,
                        c_view_header, compiling_types, declared_names as declared_names,
                        framework_headers as framework_headers, host_libs as host_libs,
                        include_lines, objc_fnparams, objc_variadics, objc_vecrecs,
-                       simd_math_header, unavailable_names)
+                       simd_math_header, header_facts, unavailable_names as unavailable_names)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 V8DIR = os.path.join(os.path.dirname(HERE), "v8")                     # pinned headers + per-build V8 generators
@@ -1333,8 +1333,7 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     lapack = ["-DACCELERATE_NEW_LAPACK"] if any("$NEWLAPACK" in n[1] for n in names) else []
     cview = c_view_header(sdk, [h for h in hdrs if h not in usable and not os.path.isabs(h)], wanted, lapack) if wanted else []
     if cview: hdrs += cview; declared, usable = declared_names(sdk, hdrs)
-    allp = c_prototypes(sdk, BASE_HEADERS + [h for h in usable if h not in BASE_HEADERS])
-    gone = unavailable_names(sdk, BASE_HEADERS + [h for h in usable if h not in BASE_HEADERS])
+    allp, gone = header_facts(sdk, BASE_HEADERS + [h for h in usable if h not in BASE_HEADERS])
     declared = declared - {n[1][1:] for n in names if n[1][1:] in gone}  # an import the SDK marks unavailable: resolved by name
     noesc = {n: TRAIL_ATTR_RE.sub("", t.replace(NOESCAPE + " ", "").replace(NOESCAPE, "")) for n, t in allp.items() if NOESCAPE in t}
     protos = allp if v8 else None

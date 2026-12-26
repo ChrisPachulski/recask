@@ -77,8 +77,22 @@ Every bed runs with the same Python as `run_beds.py`, from the repository root.
 
 ## Runners outside the default list
 
-- `tests/perf/run_perf.py` — speed of translated benchmarks against native builds, after checking that their output matches.
+- `tests/perf/run_perf.py` compares native and translated output and timing. Run all 18 programs with no arguments or supply benchmark names. Each side gets one warmup and five timed runs in alternating order. All runs must exit successfully, produce identical output and supply exactly one positive kernel time. Each invocation writes a new JSON report to `tests/perf/results/`.
 - `guestrt/census_rt.py` — guest C++ runtime instruction census described in [guestrt/BUILD.md](../guestrt/BUILD.md).
+
+## Performance budgets
+
+Use an idle Intel Mac, record the SDK and compiler, and keep link mode, input sizes and machine settings constant. Pick the baseline from a passing report for the same workload. Review spreads and repeat noisy measurements. The regression limit applies to each translated kernel median. The slowdown limit applies to the geometric mean of translated/native ratios.
+
+With `--max-regression`, the runner checks the recorded platform, SDK, compiler version, sanitizer, link mode, sample count, source and shared benchmark header. It refuses incomplete or incompatible baselines. Match physical hardware and background load separately. Timing spread and individual samples stay in the report so a slow kernel can be investigated even if the overall mean passes.
+
+```sh
+sbtenv/bin/python tests/perf/run_perf.py b01_int b02_nbody
+sbtenv/bin/python tests/perf/run_perf.py b01_int b02_nbody --baseline path/to/prior.json --max-regression 10
+sbtenv/bin/python tests/perf/run_perf.py --max-slowdown 3
+```
+
+These numbers illustrate the switches. Set budgets from representative measurements. A build error, inconsistent output, invalid timing or exceeded budget returns 1. Invalid arguments or missing required baseline data return 2. The stabilization bed exercises these verdicts using deterministic observations. For component-level profiling, inspect `compile_stats.json` alongside the report.
 
 ## Single instructions
 

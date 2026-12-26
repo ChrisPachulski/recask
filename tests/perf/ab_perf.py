@@ -46,22 +46,29 @@ def translate(side: str, exe: str, name: str) -> tuple[str, str]:
     r = subprocess.run([PY, os.path.join(PERF, "ab_translate.py"), SIDES[side], exe, os.path.join(OUT, side, name)],
                        capture_output=True, text=True)
     line = (r.stdout.strip().splitlines() or [r.stderr.strip()[-600:]])[-1]
-    return (line.split()[1] if line.startswith("EXE ") else ""), line
+    fields = line.rsplit(" ", 4)
+    if r.returncode or len(fields) != 5 or fields[1::2] != ["lift", "build"] or not fields[0].startswith("EXE "):
+        return "", line
+    return fields[0][4:], line
 
 def timed(exe: str) -> tuple[str, float]:
     """(stdout + exit status, kernel seconds from PERF_NS) of one run."""
     r = subprocess.run([exe], cwd=os.path.dirname(exe), capture_output=True, text=True, timeout=600)
-    ns = [int(ln.split()[1]) for ln in r.stderr.splitlines() if ln.startswith("PERF_NS ")]
-    return r.stdout + "EXIT %d\n" % r.returncode, ns[-1] / 1e9 if ns else math.nan
+    ns = [ln[8:] for ln in r.stderr.splitlines() if ln.startswith("PERF_NS ")]
+    elapsed = int(ns[0]) / 1e9 if len(ns) == 1 and ns[0].isdecimal() else math.nan
+    return r.stdout + "EXIT %d\n" % r.returncode, elapsed
 
 def interleaved(exes: dict) -> dict:
     """side -> {'outs': set of outputs, 'k': kernel seconds}, after one warm-up run per side."""
-    for e in exes.values(): timed(e)
     res = {s: {"outs": set(), "k": []} for s in exes}
-    for _ in range(RUNS):
-        for s, e in exes.items():
+    order = list(exes)
+    for i in range(RUNS + 1):
+        for s in order:
+            e = exes[s]
             o, k = timed(e)
-            res[s]["outs"].add(o); res[s]["k"].append(k)
+            res[s]["outs"].add(o)
+            if i: res[s]["k"].append(k)
+        order = order[1:] + order[:1]
     return res
 
 def spread(xs: list[float]) -> float:
@@ -72,12 +79,16 @@ def bench(src: str, sdk: str) -> str:
     """One A/B table line."""
     name = os.path.splitext(src)[0]
     nexe, aexe = build(src, "x86_64", sdk), build(src, "arm64", sdk)
-    tr = {s: translate(s, aexe, name) for s in SIDES}
-    bad = [s + ": " + line for s, (e, line) in tr.items() if not e]
-    if bad: return "%-12s TRANSLATE FAIL %s" % (name, bad)
-    res = interleaved({"native": nexe, **{s: e for s, (e, _l) in tr.items()}})
+    exes = {"native": nexe}
+    for side in SIDES:
+        exe, line = translate(side, aexe, name)
+        if not exe: return f"{name:<12} TRANSLATE FAIL {side}: {line}"
+        exes[side] = exe
+    res = interleaved(exes)
     outs = [r["outs"] for r in res.values()]
-    same = all(len(o) == 1 for o in outs) and len(set.union(*outs)) == 1 and "EXIT 0" in next(iter(outs[0]))
+    same = all(len(o) == 1 for o in outs) and len(set.union(*outs)) == 1 and next(iter(outs[0])).endswith("EXIT 0\n")
+    if not same: return f"{name:<12} DIFF output or exit status"
+    if not all(0 < t < math.inf for r in res.values() for t in r["k"]): return f"{name:<12} INVALID TIMING"
     med = {s: statistics.median(r["k"]) for s, r in res.items()}
     return "%-12s %-5s native %8.1f (%4.1f%%)  base %8.1f (%4.1f%%)  lane %8.1f (%4.1f%%)  lane/base %5.3f  base/nat %5.2fx  lane/nat %5.2fx" % (
         name, "MATCH" if same else "DIFF", med["native"] * 1e3, 100 * spread(res["native"]["k"]), med["base"] * 1e3,
@@ -88,6 +99,7 @@ def bench(src: str, sdk: str) -> str:
 # run
 ###############
 SDK = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True).stdout.strip()
+if set(ONLY) - {os.path.splitext(src)[0] for src in BENCH}: raise SystemExit("unknown benchmark")
 T0 = time.time()
 print("base %s vs lane %s: ms medians of %d interleaved runs (spread = (max-min)/median); lane/base < 1 is faster" % (
     SIDES["base"], SIDES["lane"], RUNS))

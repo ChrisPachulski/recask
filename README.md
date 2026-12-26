@@ -128,6 +128,8 @@ For repeat translations, export `GDYLD_LIFT_CACHE="$PWD/sbt/build/lift-cache"`. 
 
 The [compatibility matrix](docs/qualification.md) distinguishes linking, startup and verified workloads. Each row gives the check to repeat and what remains unverified.
 
+Run `examples/portable/run.sh` to build native Intel and ARM64 copies of Lua and zlib from checksum-verified sources, translate the ARM64 binaries, and compare their output. See [performance budgets](docs/testing.md#performance-budgets) to compare individual kernels with a prior run.
+
 Four programs, each with a script under `examples/` that downloads its inputs at pinned hashes and checks the result.
 The numbers are from an Intel iMac (Core i9-10910, AMD Radeon Pro 5700).
 

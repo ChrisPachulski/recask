@@ -14,7 +14,7 @@ on:
         type: boolean
         default: true
       release_checks:
-        description: "Check the desktop workflow and SQLite against native Intel output"
+        description: "Check the desktop, SQLite, Lua and zlib against native Intel output"
         type: boolean
         default: false
 
@@ -91,6 +91,14 @@ jobs:
         env:
           GDYLD_LINK_MODE: split
         run: examples/sqlite/run.sh "$RUNNER_TEMP/recask-sqlite"
+
+      - name: Check Lua interpreter and bytecode
+        if: matrix.group == 'verification' && github.event_name == 'workflow_dispatch' && inputs.release_checks
+        run: examples/portable/run.sh lua
+
+      - name: Compare zlib streams in both directions
+        if: matrix.group == 'tsan' && github.event_name == 'workflow_dispatch' && inputs.release_checks
+        run: examples/portable/run.sh zlib
 
       - name: UBSan on lifted microtests and fuzzer
         if: matrix.group == 'ubsan'
