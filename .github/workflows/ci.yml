@@ -19,14 +19,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fast:
-    name: Static, Fast Loop, UBSan & TSan
+  checks:
+    name: Check ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Put the longest groups first when fewer than five Intel slots are free.
+        group: [runtime, verification, ubsan, tsan, instructions]
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Compute SDK version
+        if: matrix.group == 'runtime' || matrix.group == 'tsan' || matrix.group == 'verification'
         id: sdk
         run: echo "ver=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
@@ -45,6 +51,7 @@ jobs:
           sbtenv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Cache guest C++ runtime (guestrt/lib)
+        if: steps.sdk.outcome == 'success'
         id: cache-guestrt
         uses: actions/cache@v4
         with:
@@ -54,21 +61,25 @@ jobs:
           key: guestrt-v2-${{ runner.os }}-${{ steps.sdk.outputs.ver }}-${{ hashFiles('guestrt/build.sh') }}
 
       - name: Build guest C++ runtime
-        if: steps.cache-guestrt.outputs.cache-hit != 'true'
+        if: steps.sdk.outcome == 'success' && steps.cache-guestrt.outputs.cache-hit != 'true'
         run: guestrt/build.sh
 
-      - name: Static gate (ruff, mypy, import DAG, invariants)
-        run: sbtenv/bin/python tools/check_static.py
+      - name: Prepare the shared Swift database before concurrent translations
+        if: matrix.group == 'runtime'
+        run: PYTHONPATH=sbt sbtenv/bin/python -c 'import gswift; gswift.sigdb()'
 
-      - name: Fast inner loop (microtests, fuzzer, Z3, send-cache model, mutation, layout, ABI)
-        run: sbtenv/bin/python tools/run_beds.py --fast --jobs=4
+      - name: Fast checks
+        if: matrix.group != 'ubsan' && matrix.group != 'tsan'
+        run: sbtenv/bin/python tools/run_beds.py --fast=${{ matrix.group }} --jobs=4
 
       - name: UBSan on lifted microtests and fuzzer
+        if: matrix.group == 'ubsan'
         env:
           GDYLD_SANITIZE: ubsan
         run: sbtenv/bin/python tools/run_beds.py --jobs=4 microtest_forms microtest_core microtest_m45 microtest_m67 fp16 fuzz_lift
 
       - name: TSan on ObjC send cache
+        if: matrix.group == 'tsan'
         env:
           GDYLD_SANITIZE: tsan
         run: sbtenv/bin/python tests/m7b/run_send_cache.py
@@ -77,9 +88,17 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fast-bed-logs
+          name: fast-bed-logs-${{ matrix.group }}
           path: tests/beds_logs/
           if-no-files-found: ignore
+
+  fast:
+    name: Static, Fast Loop, UBSan & TSan
+    needs: checks
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.checks.result }}" = success
 
   asan:
     name: ASan Host-Runtime Suite (14 beds)

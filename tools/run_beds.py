@@ -1,5 +1,5 @@
 """Runs the main bed list in parallel workers (GPU beds afterwards, one at a time), one log per bed, and prints each
-bed's exit, seconds and summary line. Extra beds (tools/beds_local.txt, optional) run after the
+bed's exit, seconds and summary line. Use --fast=<group> for one CI group. Extra beds (tools/beds_local.txt, optional) run after the
 built-in ones. Usage: run_beds.py [--fast|--asan] [--jobs=N] [--log=<dir>] [bed names ...] (default: all, 4 jobs).
 Every runner exits 1 when a case fails (sbt/gate.py; known gaps are listed in the runner); exit 1 if any bed exited nonzero."""
 ###############
@@ -48,9 +48,12 @@ PUBLIC_BEDS = [
     ("m4a_ix", ["tests/m4a_adv/run_ix.py"]),
     ("m4a_ui2", ["tests/m4a_adv/run_ui2.py"]),
 ]
-FAST_BEDS = {"static", "stabilization", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67",
-             "fuzz_lift", "formal_z3", "formal_send_cache", "mutate_lifter", "guestrt_layout",
-             "m3a2_cf", "m6c_flags", "fp16", "abi", "check_ab_exit", "bundle_portable"}   # fast inner loop (~1 min)
+FAST_GROUPS = {
+    "instructions": {"static", "microtest_forms", "microtest_core", "microtest_m45", "microtest_m67", "fuzz_lift", "fp16"},
+    "verification": {"formal_z3", "formal_send_cache", "mutate_lifter", "check_ab_exit"},
+    "runtime": {"stabilization", "guestrt_layout", "m3a2_cf", "m6c_flags", "abi", "bundle_portable"},
+}
+FAST_BEDS = set().union(*FAST_GROUPS.values())
 ASAN_BEDS = {"adv", "cxx", "cxx_adv", "objc", "objc_adv", "swift", "swift_adv", "m5b_cb", "m5b_dl",
              "dl", "bundle_portable", "msglookup", "send_cache", "uiguard"}               # host-runtime beds compatible with AddressSanitizer
 LOCAL_FILE = os.path.join(ROOT, "tools", "beds_local.txt")             # optional, one per line: cpu|gpu|after <name> <args ...>
@@ -114,9 +117,13 @@ def run_all(beds: list, gpu: list, jobs: int, log: str, env: dict[str, str]) -> 
 ###############
 # run
 ###############
-JOBS, LOG, PICK, FAST, ASAN = options(sys.argv[1:])
+GROUPS = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--fast=")]
+if GROUPS and (len(GROUPS) != 1 or GROUPS[0] not in FAST_GROUPS or "--fast" in sys.argv[1:]):
+    raise SystemExit("choose one --fast group: " + ", ".join(FAST_GROUPS))
+JOBS, LOG, PICK, FAST, ASAN = options(["--fast" if a.startswith("--fast=") else a for a in sys.argv[1:]])
+if GROUPS and PICK: raise SystemExit("cannot combine a fast group with explicit beds")
 ENV = run_env(ASAN)
-PRESET = FAST_BEDS if FAST else ASAN_BEDS if ASAN else None
+PRESET = FAST_GROUPS[GROUPS[0]] if GROUPS else FAST_BEDS if FAST else ASAN_BEDS if ASAN else None
 CPU_SEL = [b for b in BEDS if (not PICK and (PRESET is None or b[0] in PRESET)) or b[0] in PICK]
 GPU_SEL = [] if PRESET is not None and not PICK else [b for b in GPU_BEDS if not PICK or b[0] in PICK]
 if not CPU_SEL and not GPU_SEL: raise SystemExit("no beds selected")
