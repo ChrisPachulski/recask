@@ -247,13 +247,16 @@ def one(case: dict) -> tuple[bool, str]:
     return diff_case(case, ora, nat)
 
 def run_batch(cases: list[dict]) -> list[tuple[bool, str]]:
-    """Run a batch of cases with batched arm64 assembly and x86-64 compilation; fall back to standalone on fault."""
+    """Bisect a faulting batch, retaining standalone diagnostics for individual failures."""
     raws = assemble_batch([c["asm"] for c in cases])
     srcs = [lift_bytes(raw, "snippet_%d" % i) for i, raw in enumerate(raws)]
     inputs = [({**c.get("regs", {}), 30: STOP}, c.get("mem", b""), c.get("vregs", {})) for c in cases]
     nats = run_native_batch(srcs, inputs)
     if nats is None:
-        return [one(c) for c in cases]
+        if len(cases) <= 2:
+            return [one(c) for c in cases]
+        mid = len(cases) // 2
+        return run_batch(cases[:mid]) + run_batch(cases[mid:])
     oras = [run_oracle(raw, regs, mem, vregs) for raw, (regs, mem, vregs) in zip(raws, inputs)]
     return [diff_case(c, ora, nat) for c, ora, nat in zip(cases, oras, nats)]
 

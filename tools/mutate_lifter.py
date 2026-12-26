@@ -113,7 +113,7 @@ def exec_oracle(td: str, sandbox_sbt: str, cmd: list[str]) -> subprocess.Complet
         dst_script = os.path.join(dst_dir, os.path.basename(cmd[0]))
         shutil.copy2(os.path.join(ROOT, cmd[0]), dst_script)
         argv = [PY, dst_script] + cmd[1:]
-    # A deliberately faulting batch retries each snippet standalone on the shared Intel runner.
+    # Leave time for fault isolation on the shared Intel runner.
     return subprocess.run(argv, cwd=td, env=env, capture_output=True, text=True, timeout=300)
 
 def check_baseline() -> tuple[str, str]:
