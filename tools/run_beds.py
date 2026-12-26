@@ -126,6 +126,18 @@ ENV = run_env(ASAN)
 PRESET = FAST_GROUPS[GROUPS[0]] if GROUPS else FAST_BEDS if FAST else ASAN_BEDS if ASAN else None
 CPU_SEL = [b for b in BEDS if (not PICK and (PRESET is None or b[0] in PRESET)) or b[0] in PICK]
 GPU_SEL = [] if PRESET is not None and not PICK else [b for b in GPU_BEDS if not PICK or b[0] in PICK]
+if ASAN and (GROUP := os.environ.get("RECASK_ASAN_GROUP")):
+    # Pair long ASan beds by hosted timings. Reject drift from the complete local preset.
+    ASAN_GROUPS = {
+        "adv": {"adv", "swift", "dl", "m5b_dl"},
+        "cxx": {"cxx", "swift_adv"},
+        "callbacks": {"cxx_adv", "m5b_cb", "bundle_portable", "uiguard", "msglookup", "send_cache"},
+        "objc": {"objc", "objc_adv"},
+    }
+    ALL_NAMES = [name for group in ASAN_GROUPS.values() for name in group]
+    if sorted(ALL_NAMES) != sorted(ASAN_BEDS): raise SystemExit("ASan groups must cover the preset exactly once")
+    if GROUP not in ASAN_GROUPS or PICK: raise SystemExit("choose one RECASK_ASAN_GROUP without explicit beds")
+    CPU_SEL = [bed for bed in CPU_SEL if bed[0] in ASAN_GROUPS[GROUP]]
 if not CPU_SEL and not GPU_SEL: raise SystemExit("no beds selected")
 os.makedirs(LOG, exist_ok=True)
 T0 = time.time()
