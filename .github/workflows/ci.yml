@@ -19,7 +19,9 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Supersede stale push/PR runs on the same ref and stale scheduled runs within
+  # schedule only, while keeping each manual workflow_dispatch run isolated.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 jobs:

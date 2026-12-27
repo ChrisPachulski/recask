@@ -147,7 +147,9 @@ SPECIAL = {"_printf": "sp_printf", "_fprintf": "sp_fprintf", "_vprintf": "sp_vpr
            "_objc_end_catch": "sp_objc_end_catch", "_objc_exception_rethrow": "sp_objc_exception_rethrow"}   # guest libc++abi
 FENV_ROUTE = {"_" + n: "gd_" + n for n in ("fegetenv", "fesetenv", "feholdexcept", "feupdateenv", "fegetround", "fesetround",
                                              "fegetexceptflag", "fesetexceptflag", "feclearexcept", "feraiseexcept", "fetestexcept")}
-DARWIN_ROUTE = {**FENV_ROUTE, "_thread_policy_get": "gd_thread_policy_get",
+PTHREAD_STACK_ROUTE = {"_pthread_get_stackaddr_np": "gd_pthread_get_stackaddr_np",
+                       "_pthread_get_stacksize_np": "gd_pthread_get_stacksize_np"}
+DARWIN_ROUTE = {**FENV_ROUTE, **PTHREAD_STACK_ROUTE, "_thread_policy_get": "gd_thread_policy_get",
                 "_nexttoward": "gd_nexttoward", "_nexttowardf": "gd_nexttowardf",
                 "_NSSearchPathForDirectoriesInDomains": "GDSearchPaths<&::NSSearchPathForDirectoriesInDomains>::call"}
 HEAP_ROUTE = {"_malloc": "gd_heap_malloc", "_calloc": "gd_heap_calloc", "_aligned_alloc": "gd_heap_aligned_alloc",
@@ -1034,6 +1036,8 @@ def bridge_entry(key: tuple, declared: set, k: int, lib_path: str, weak: bool, v
     if not lib and name == "__FE_DFL_DISABLE_DENORMS_ENV": return "GD_E(gd_flush_env, %s)" % lit, "arm-fenv", ""
     if not lib and name in DARWIN_ROUTE and base0 in declared:
         return "GD_ER(%s, %s, %s)" % (DARWIN_ROUTE[name], base0, lit), "prototype", ""
+    if lib and name in PTHREAD_STACK_ROUTE and base0 in declared:
+        return "GD_QR(%s, %s, %s, %s)" % (PTHREAD_STACK_ROUTE[name], base0, lit, json.dumps(lib_path)), "per-library", ""
     if name in HEAP_ROUTE and not lib: return "GD_ER(%s, %s, %s)" % (HEAP_ROUTE[name], base0, lit), "prototype", ""
     if name in ABI_ROUTE and not lib and base0 in declared:
         return "GD_ERP(&gd_abi_%d::fn, %s, %s)" % (k, base0, lit), "prototype", "using gd_abi_%d = %s;" % (k, ABI_ROUTE[name])

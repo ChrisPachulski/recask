@@ -598,9 +598,19 @@ template<class T> struct After { static void run(const T&) {} };
 template<class F> void fix_fn(F& f) { f = to_host_fn<F>((uint64_t)(uintptr_t)f); }
 struct CbScope {                                              /* undone on every exit, a C++ exception or longjmp included */
   CPU* prev; GStack st; GStack* own; uint64_t lo = tls_stk_lo, hi = tls_stk_hi;
-  ~CbScope() { tls_cur = prev; tls_stk_lo = lo; tls_stk_hi = hi; if (own) own->busy = 0; gstack_free(st); }
+  ~CbScope() {
+    tls_cur = prev;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);                  /* restore CPU before unwinding TLS bounds or releasing stack */
+    tls_stk_lo = lo; tls_stk_hi = hi;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (own) own->busy = 0;
+    gstack_free(st);
+  }
 };
-static void stk_enter(const GStack& s) { tls_stk_lo = (uint64_t)(uintptr_t)s.base; tls_stk_hi = tls_stk_lo + s.len; }
+static void stk_enter(const GStack& s) {
+  tls_stk_lo = (uint64_t)(uintptr_t)s.base; tls_stk_hi = tls_stk_lo + s.len;
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);                    /* publish bounds before tls_cur points into this stack */
+}
 /* run guest code at g on a fresh frame: x8 = indirect result address, `write` places the arguments */
 template<class W> void enter_guest_w(CPU& nc, void* x8, uint64_t g, W&& write) {
   memset(&nc, 0, sizeof nc);
@@ -609,7 +619,8 @@ template<class W> void enter_guest_w(CPU& nc, void* x8, uint64_t g, W&& write) {
     CPU* prev = s.prev;
     if (!prev) {                                              /* host-owned thread: cached stack, fresh one if busy */
       s.own = cb_stack();
-      if (s.own->busy) { s.own = nullptr; s.st = gstack(GD_CB_STACK); } else s.own->busy = 1;
+      if (s.own->busy) { s.own = nullptr; s.st = gstack(GD_CB_STACK); }
+      else { s.own->busy = 1; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
       stk_enter(s.own ? *s.own : s.st);
     }
     uint64_t top = prev ? ((prev->SP - GD_REDZONE) & ~15ULL) : s.own ? s.own->top : s.st.top;
@@ -970,6 +981,12 @@ template<class PT> struct GenQ {                             /* EK_QUAL: same br
   static_assert(!gd::LdSig<PT>::v, GD_LDBL_MSG);
   static void call(CPU* c, int k) { if constexpr (gd::fnp<PT>::v) gd::Inv<PT>::call_rt(c, QFN[k]); else undecomposable<PT>(k); }
 };
+template<auto R, auto Real> struct GenQR {                   /* EK_QUAL + DARWIN_ROUTE: verify resolved symbol, call route */
+  static void call(CPU* c, int k) {
+    if (QFN[k] != reinterpret_cast<const void*>(Real)) die("unexpected ABI symbol", (uint64_t)(uintptr_t)QFN[k]);
+    Gen<R>::call(c, k);
+  }
+};
 template<class PT> struct GenH {                             /* GD_EH: a function whose type the templates cannot match */
   static_assert(!gd::LdSig<PT>::v, GD_LDBL_MSG);
   static void call(CPU* c, int k) { gd::Inv<PT>::call_rt(c, const_cast<void*>(ENT[k].addr)); }
@@ -977,10 +994,11 @@ template<class PT> struct GenH {                             /* GD_EH: a functio
 /* GD_EH: called through its type with the noescape parameter attribute dropped (gdyld's libclang spelling) */
 #define GD_EH(t, n, nm) {&GenH<t*>::call, 0, reinterpret_cast<void*>(&::n), nm, EK_FN, reinterpret_cast<const void*>(&::n), nullptr}
 /* GD_E prototype, GD_L long double math as its double twin (no host function of the guest's type), GD_Q per-library,
-   GD_S special, GD_U undeclared */
+   GD_QR per-library routed, GD_S special, GD_U undeclared */
 #define GD_E(n, nm) {&Gen<&::n>::call, Gen<&::n>::data(), Gen<&::n>::fnp(), nm, Gen<&::n>::isfn ? EK_FN : EK_DATA, Gen<&::n>::addr(), nullptr}
 #define GD_L(n, nm) {&Gen<&::n>::call, 0, nullptr, nm, EK_FN, Gen<&::n>::addr(), nullptr}
 #define GD_Q(n, nm, lib) {&GenQ<decltype(&::n)>::call, 0, nullptr, nm, EK_QUAL, nullptr, lib}
+#define GD_QR(r, real, nm, lib) {&GenQR<&::r, &::real>::call, 0, nullptr, nm, EK_QUAL, nullptr, lib}
 #define GD_S(h, nm) {&h, 0, nullptr, nm, EK_SPECIAL, nullptr, nullptr}
 /* GD_ER (gdyld HEAP_ROUTE): the guest's calls go through route r; dlsym, dladdr and callbacks see the real function.
    GD_ERP: the same with the route given as a function pointer expression (gdyld ABI_ROUTE's Abi* conversions). */
@@ -1029,4 +1047,3 @@ template<class G, class R, class C, class H, R (*F)(C, H*)> struct AbiNarrowOne<
 #define GD_QT(t, nm, lib) {&GenQ<t*>::call, 0, nullptr, nm, EK_QUAL, nullptr, lib}
 /* GD_V8: a libv8* import through its generated wrapper v8b::b_k (gen/v8_bridges.inc) */
 #define GD_V8(k, nm) {&Gen<v8b::b_##k>::call, 0, Gen<v8b::b_##k>::fnp(), nm, EK_FN, Gen<v8b::b_##k>::addr(), nullptr}
-

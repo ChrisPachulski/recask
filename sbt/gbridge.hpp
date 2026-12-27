@@ -154,9 +154,12 @@ struct TlsRestore { CPU* p; ~TlsRestore() { tls_cur = p; } };   /* a longjmp lea
 
 /* guest stacks: mmap with a PROT_NONE guard page below (overflow faults instead of corrupting the heap) and a
    pad above the top (variadic bridges read slots past the last argument) */
+static size_t gd_page_size;                                   /* cached once at startup (cstubs_init) for signal-safe bounds */
+static size_t page_size() { return gd_page_size ? gd_page_size : (gd_page_size = (size_t)getpagesize()); }
 struct GStack { void* base; size_t len; uint64_t top; int busy; };
 static GStack gstack(size_t sz) {
-  size_t pg = (size_t)getpagesize(); sz = (sz + pg - 1) & ~(pg - 1);
+  size_t pg = page_size(); sz = (sz + pg - 1) & ~(pg - 1);
+  if (!sz) die("guest stack size must be non-zero", 0);
   size_t len = pg + sz + GD_STACK_PAD;
   void* b = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (b == MAP_FAILED) die("guest stack mmap failed", sz);
@@ -263,6 +266,7 @@ _gd_ctramp:
   jmpq *(%r11)
 )");
 __attribute__((constructor)) static void cstubs_init() {   /* before main and before any embedder of this runtime */
+  gd_page_size = (size_t)getpagesize();
   size_t len = (size_t)GD_MAX_CLOSURES * CSTUB_SZ;
   void* m = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (m == MAP_FAILED) die("closure stub mmap failed", len);
@@ -351,6 +355,7 @@ static uint64_t handle_of(void* fn, void (*call)(CPU*, void*), bool decl = false
   pthread_mutex_unlock(&reg_mu);
   return GD_HANDLE_BASE + (uint64_t)i * GD_HANDLE_SLOT;
 }
+static void (*gd_host_fn_override(uint64_t))(CPU*, void*);    /* gbridge_specials.hpp: routed host functions reached via dlsym or fn ptr */
 /* host code address -> guest-held value (decl as handle_of) */
 static uint64_t code_to_guest(uint64_t v, void (*call)(CPU*, void*), bool decl = false) {
   if (v < 4096 || v > ~4095ULL) return v;                     /* NULL, SIG_DFL/SIG_IGN/SIG_HOLD/SIG_ERR sentinels */
@@ -358,6 +363,7 @@ static uint64_t code_to_guest(uint64_t v, void (*call)(CPU*, void*), bool decl =
   if (uint64_t g = gobjc_target(v)) return g;                 /* a typed ObjC method or block closure */
   for (int k = 0; k < NIMP; k++)                              /* an import: the guest's own pointer to it */
     if (ENT[k].hostfn && (uint64_t)(uintptr_t)ENT[k].hostfn == v) return GD_IMPORT_BASE + (uint64_t)k * GD_IMP_SLOT;
+  if (void (*ov)(CPU*, void*) = gd_host_fn_override(v)) return handle_of((void*)(uintptr_t)v, ov, true);
   return handle_of((void*)(uintptr_t)v, call, decl);
 }
 /* 1 if p lies in an instruction section of a loaded image. By section, not segment: an executable __TEXT segment also

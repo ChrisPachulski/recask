@@ -1,6 +1,8 @@
 """ABI-route bed: abi_main.c (SecureTransport cipher-suite arrays, whose element type is 2 bytes on arm64 macOS and 4 on
 x86_64) built for x86_64 (native oracle) and arm64 (translated by gdyld). The translated run must MATCH the oracle plain
 and under GDYLD_HEAP_GUARD=1-3072 (every small guest block guarded, so a host write past the guest's buffer stops loudly).
+Also checks Darwin fenv conversion and current-thread pthread_get_stackaddr_np / pthread_get_stacksize_np guest stack
+bounds (including dlsym-only lookup, foreign-thread loud refusal, and an unrouted baseline negative control).
 Prints one line per run and a summary. Run bare: sbtenv/bin/python tests/abi/run_abi.py"""
 ###############
 # imports and constants
@@ -65,6 +67,53 @@ if ORACLE[0] or "four rounding modes" not in ORACLE[1]: raise SystemExit(f"fenv 
 ROWS.append(match_line("fenv", ORACLE, run_exe([FLOAT["exe"]], {})))
 REJECT = run_exe([FLOAT["exe"], "invalid"], {})
 ROWS.append(("PASS" if REJECT[0] == 70 and "unsupported arm64 FPCR bits" in REJECT[2] else "FAIL") + " unsupported FPCR control")
+PX, EPX = build("x86_64", "pthread_stack")
+PA, EPA = build("arm64", "pthread_stack")
+if EPX or EPA: raise SystemExit(EPX + EPA)
+PSTACK = gdyld.translate(PA, os.path.join(BUILD, "gdyld_pthread_stack"), SDK)
+if PSTACK["error"] or PSTACK["unsupported"]: raise SystemExit(PSTACK["error"] or str(PSTACK["unsupported"]))
+PS_ORACLE = run_exe([PX], {})
+if PS_ORACLE[0] or "pthread_stack:" not in PS_ORACLE[1]: raise SystemExit(f"pthread_stack oracle failed: {PS_ORACLE}")
+ROWS.append(match_line("pthread_stack", PS_ORACLE, run_exe([PSTACK["exe"]], {})))
+for _mode in ("foreign_addr", "foreign_size"):
+    _f = run_exe([PSTACK["exe"], _mode], {})
+    _ok = _f[0] == 70 and "only pthread_self() is supported" in _f[2]
+    ROWS.append(("%s pthread_stack %s loud stop exit %d%s" % (
+        "PASS" if _ok else "FAIL", _mode, _f[0], "" if _ok else f" | stdout {_f[1]!r} | stderr {_f[2][-400:]!r}")))
+DX, EDX = build("x86_64", "pthread_stack_dlsym")
+DA, EDA = build("arm64", "pthread_stack_dlsym")
+if EDX or EDA: raise SystemExit(EDX + EDA)
+PDLSYM = gdyld.translate(DA, os.path.join(BUILD, "gdyld_pthread_stack_dlsym"), SDK)
+if PDLSYM["error"] or PDLSYM["unsupported"]: raise SystemExit(PDLSYM["error"] or str(PDLSYM["unsupported"]))
+PD_ORACLE = run_exe([DX], {})
+if PD_ORACLE[0] or "pthread_stack_dlsym:" not in PD_ORACLE[1]: raise SystemExit(f"pthread_stack_dlsym oracle failed: {PD_ORACLE}")
+ROWS.append(match_line("pthread_stack_dlsym", PD_ORACLE, run_exe([PDLSYM["exe"]], {})))
+QUAL_DECL = {"pthread_get_stackaddr_np", "pthread_get_stacksize_np", "fegetenv"}
+QUAL_LIB = "/usr/lib/libSystem.B.dylib"
+QUAL_CHECKS = [
+    (gdyld.bridge_entry((QUAL_LIB, "_pthread_get_stackaddr_np"), QUAL_DECL, 0, QUAL_LIB, False),
+     ('GD_QR(gd_pthread_get_stackaddr_np, pthread_get_stackaddr_np, "_pthread_get_stackaddr_np", "/usr/lib/libSystem.B.dylib")', "per-library", "")),
+    (gdyld.bridge_entry((QUAL_LIB, "_pthread_get_stacksize_np"), QUAL_DECL, 1, QUAL_LIB, False),
+     ('GD_QR(gd_pthread_get_stacksize_np, pthread_get_stacksize_np, "_pthread_get_stacksize_np", "/usr/lib/libSystem.B.dylib")', "per-library", "")),
+    (gdyld.bridge_entry((QUAL_LIB, "_fegetenv"), QUAL_DECL, 2, QUAL_LIB, False),
+     ('GD_Q(fegetenv, "_fegetenv", "/usr/lib/libSystem.B.dylib")', "per-library", "")),
+    (gdyld.bridge_entry(("", "_pthread_get_stackaddr_np"), QUAL_DECL, 3, "", False),
+     ('GD_ER(gd_pthread_get_stackaddr_np, pthread_get_stackaddr_np, "_pthread_get_stackaddr_np")', "prototype", "")),
+]
+QUAL_BAD = [(g, w) for g, w in QUAL_CHECKS if g != w]
+ROWS.append("%s pthread_stack qualified routing%s" % ("PASS" if not QUAL_BAD else "FAIL", "" if not QUAL_BAD else f" | mismatch {QUAL_BAD!r}"))
+SAVED_DARWIN_ROUTE = dict(gdyld.DARWIN_ROUTE)
+try:                                                           # negative control: unrouted host stack bounds must miss guest locals
+    for _sym in ("_pthread_get_stackaddr_np", "_pthread_get_stacksize_np"):
+        gdyld.DARWIN_ROUTE.pop(_sym, None)
+    PS_OFF = gdyld.translate(PA, os.path.join(BUILD, "gdyld_pthread_noroute"), SDK)
+finally:
+    gdyld.DARWIN_ROUTE = SAVED_DARWIN_ROUTE
+if PS_OFF["error"] or PS_OFF["unsupported"]: raise SystemExit(PS_OFF["error"] or str(PS_OFF["unsupported"]))
+PS_GOT = run_exe([PS_OFF["exe"]], {})
+PS_CAUGHT = PS_GOT[0] != 0 and "local outside [low, top)" in PS_GOT[1]
+ROWS.append("%s pthread_stack negative control (routes off) exit %d%s" % (
+    "PASS" if PS_CAUGHT else "FAIL", PS_GOT[0], "" if PS_CAUGHT else f" | stdout {PS_GOT[1]!r} | stderr {PS_GOT[2][-400:]!r}"))
 gdyld.ABI_ROUTE = {}                                           # negative control: the guarded run must stop at the overflow
 OFF = gdyld.translate(GUEST, os.path.join(BUILD, "gdyld_noroute"), SDK)
 GOT = run_exe([OFF["exe"]], GUARD)

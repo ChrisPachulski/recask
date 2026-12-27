@@ -633,8 +633,11 @@ static void* tramp(void* p) {                                 /* host thread run
     die("non-local transfer found no owning frame on this thread", r.pc);
   }
   tls_cur = nullptr;                                          /* thread_local dtors at exit get a callback stack */
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  gd::tls_stk_lo = gd::tls_stk_hi = 0;
+  __atomic_signal_fence(__ATOMIC_SEQ_CST);
   uint64_t r = c->X[0];
-  free(c); gstack_free(st); gd::tls_stk_lo = gd::tls_stk_hi = 0;
+  free(c); gstack_free(st);
   return (void*)(uintptr_t)r;
 }
 static void sp_pthread_create(CPU* c, int) {                  /* guest stack size follows the guest's attr */
@@ -651,6 +654,37 @@ static void sp_pthread_create(CPU* c, int) {                  /* guest stack siz
   pthread_attr_destroy(&ha);
   if (rc) free(t);
   RET(rc);
+}
+/* current-thread guest stack bounds (Darwin pthread_get_stackaddr_np / pthread_get_stacksize_np): derive the exact
+   usable [base + pg, hi - GD_STACK_PAD) slice from gd::tls_stk_lo..gd::tls_stk_hi, excluding the PROT_NONE guard page
+   and the above-top variadic pad. Foreign threads stop loudly: never return host stack bounds or probe arbitrary handles. */
+static void gd_current_gstack(pthread_t t, const char* fn, uint64_t* top_out, size_t* size_out) {
+  if (!pthread_equal(t, pthread_self()))
+    die_name("querying another thread's stack bounds is unsupported (only pthread_self() is supported)", fn);
+  uint64_t lo = gd::tls_stk_lo, hi = gd::tls_stk_hi;
+  size_t pg = page_size();
+  if (!lo || hi < lo || (hi - lo) <= pg + GD_STACK_PAD)
+    die_name("current thread has no active guest stack", fn);
+  uint64_t top = hi - GD_STACK_PAD;
+  *top_out = top;
+  *size_out = (size_t)(top - (lo + pg));
+}
+static void* gd_pthread_get_stackaddr_np(pthread_t t) {
+  uint64_t top = 0; size_t sz = 0;
+  gd_current_gstack(t, "pthread_get_stackaddr_np", &top, &sz);
+  return (void*)(uintptr_t)top;
+}
+static size_t gd_pthread_get_stacksize_np(pthread_t t) {
+  uint64_t top = 0; size_t sz = 0;
+  gd_current_gstack(t, "pthread_get_stacksize_np", &top, &sz);
+  return sz;
+}
+static void gd_pthread_get_stackaddr_np_rt(CPU* c, void*) { Gen<&::gd_pthread_get_stackaddr_np>::call(c, -1); }
+static void gd_pthread_get_stacksize_np_rt(CPU* c, void*) { Gen<&::gd_pthread_get_stacksize_np>::call(c, -1); }
+static void (*gd_host_fn_override(uint64_t v))(CPU*, void*) {
+  if (v == (uint64_t)reinterpret_cast<uintptr_t>(&::pthread_get_stackaddr_np)) return &gd_pthread_get_stackaddr_np_rt;
+  if (v == (uint64_t)reinterpret_cast<uintptr_t>(&::pthread_get_stacksize_np)) return &gd_pthread_get_stacksize_np_rt;
+  return nullptr;
 }
 static pthread_key_t* TLVK;
 enum { TLV_HDR = 16 };                                        /* block header: owning TLV image index */
@@ -681,4 +715,3 @@ static void sp_tlv(CPU* c, int) {                             /* __tlv_bootstrap
   }
   c->X[0] = (uint64_t)(uintptr_t)b + tlv_off(t) + d[2];
 }
-

@@ -51,7 +51,7 @@ The shared gate rejects duplicate identifiers and empty result sets. Every ABI p
 | `msglookup` | `tests/m7b/run_msglookup.py` | The `objc_msgLookup` thunks, natively on the host. |
 | `send_cache` | `tests/m7b/run_send_cache.py` | One send site under swizzling, method changes, forwarding, KVO and two threads, against the native build. |
 | `heapguard` | `tests/heapguard/run_heapguard.py` | `GDYLD_HEAP_GUARD` stops overflows, use after free and double frees; `GDYLD_PROFILE` writes no guest names. |
-| `abi` | `tests/abi/run_abi.py` | Cipher-suite array widths, Darwin floating-point environment conversion, per-thread rounding, dynamic lookup, direct FPCR access and unsupported controls. |
+| `abi` | `tests/abi/run_abi.py` | Cipher-suite array widths, Darwin floating-point environment conversion, per-thread rounding, dynamic lookup, direct FPCR access, unsupported controls, and current-thread `pthread_get_stackaddr_np`/`pthread_get_stacksize_np` guest stack bounds (direct, function-pointer, `dlsym`-only, foreign-thread loud stop, and unrouted baseline negative control). |
 | `guestrt_layout` | `guestrt/verify_layout.py` | Verifies all 50 `sizeof`/`alignof`/`offsetof` libc++ layout probes and `std::string` long-flag disassembly match between the host SDK and `guestrt/lib`. |
 | `m4a_ix` | `tests/m4a_adv/run_ix.py` | Interior entry points, sorted chunk lookup tables, cross-chunk declarations, and `dlsym` calls into the main image. |
 | `m4a_ui2` | `tests/m4a_adv/run_ui2.py` | Additional UI-guard routes including stops inside `+load` and constructors under `GDYLD_INIT_ONLY`. |

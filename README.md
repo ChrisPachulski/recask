@@ -250,7 +250,7 @@ It loads the executable and its arm64 dylibs in dyld's order, applies their reba
 `sbt/recompile.py` lifts every function to C, with `sbt/lift_scalar.py` and `sbt/lift_neon.py` covering the scalar and NEON instruction families.
 Each host import gets one entry in the generated `bridge.hpp`, and the host runtime in `sbt/gbridge.hpp`, `sbt/gobjc.hpp` and `sbt/gswift.hpp` is compiled into the generated `host.cpp`.
 clang compiles all of it for x86-64 and links `translated`.
-At start, `translated` maps the guest images at fixed addresses from `0x200000000`, binds the host imports, registers the Objective-C classes and Swift records, runs the initializers in dependency order, and calls the program's `main`.
+At start, `translated` maps the guest images at fixed addresses from `0x240000000`, binds the host imports, registers the Objective-C classes and Swift records, runs the initializers in dependency order, and calls the program's `main`.
 
 [docs/how-it-works.md](docs/how-it-works.md) follows each step and lists the files in the output directory.
 

@@ -121,13 +121,16 @@ def bundle_app(in_app: str, out_app: str, ui_guard: bool, sign_id: str | None, s
         except (ValueError, OSError, LookupError, MemoryError) as e:
             if isinstance(e, (KeyError, IndexError)): raise
             raise SystemExit("bundle_app.py: %s: %s" % (type(e).__name__, str(e)[-2000:])) from None
-        parent = os.path.dirname(out_app)
-        os.makedirs(parent, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=parent) as staging:
-            staged = os.path.join(staging, os.path.basename(out_app))
-            stage_bundle(in_app, staged, exe_name, wdir, sign_id, images, libraries)
-            validate_paths(in_app, out_app, reuse or work_dir)
-            publish(staged, out_app)
+        try:
+            parent = os.path.dirname(out_app)
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=parent) as staging:
+                staged = os.path.join(staging, os.path.basename(out_app))
+                stage_bundle(in_app, staged, exe_name, wdir, sign_id, images, libraries)
+                validate_paths(in_app, out_app, reuse or work_dir)
+                publish(staged, out_app)
+        except (ValueError, OSError, shutil.Error) as e:
+            raise SystemExit("bundle_app.py: publish failed: %s: %s" % (type(e).__name__, str(e)[-2000:])) from None
         nbins = len(images)
         print("bundled %s -> %s | images: %d | plugins: %d | signed: %s" % (
             os.path.basename(in_app), out_app, nbins, len(extras), sign_id if sign_id is not None else "no"))

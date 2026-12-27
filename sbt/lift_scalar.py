@@ -100,9 +100,10 @@ static __attribute__((noinline,cold)) float s_nancvt_ds(double f){
   uint64_t a=s_fu64(f); return s_tf32(((uint32_t)(a>>63)<<31)|0x7fc00000u|(uint32_t)((a>>29)&0x7fffffu));}
 static inline uint32_t s_cvt_ds(uint64_t a){
   double x=s_tf64(a); float q=(float)x; if(__builtin_expect(q!=q,0))q=s_nancvt_ds(x); return s_fu32(q);}
+static inline double n_rne64(double);
 static inline uint64_t s_f2i(double v,int md,int bits,int uns){
   if(v!=v)return 0;
-  double r=md==0?round(v):md==1?floor(v):md==2?ceil(v):md==3?trunc(v):rint(v);
+  double r=md==0?round(v):md==1?floor(v):md==2?ceil(v):md==3?trunc(v):n_rne64(v);
   if(uns){ if(r<=0)return 0;
     double ulim=bits==64?18446744073709551616.0:bits==32?4294967296.0:65536.0;
     if(r>=ulim)return bits==64?~0ULL:bits==32?0xffffffffULL:0xffffULL;
