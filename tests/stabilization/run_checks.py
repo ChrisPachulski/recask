@@ -288,6 +288,17 @@ def checks(tmp: Path) -> None:
     with patch.dict(os.environ, GDYLD_LINK_MODE="auto"), patch.object(gdyld, "run_timed", side_effect=[overflow, ok, ok, ok]):
         err, stats = gdyld.link_objects(str(tmp), [], link)
         assert not err and [s[0] for s in stats] == ["link-before-split", "gd_loader.c.o", "RecaskCode0.dylib", "link"]
+    # More object paths than one command line may hold, with a space and a quote in the folder.
+    many = tmp / ('many "objects" ' + "x" * 180)
+    many.mkdir()
+    for name, text in (("main", "int main(void) { return 0; }"), ("empty", "")):
+        subprocess.run(["/usr/bin/clang", "-arch", "x86_64", "-x", "c", "-c", "-", "-o", str(many / (name + ".o"))], input=text.encode(), check=True)
+    paths = [str(many / "main.o")]
+    while sum(map(len, paths)) <= os.sysconf("SC_ARG_MAX"):
+        paths.append(str(many / f"empty{len(paths)}.o"))
+        os.link(many / "empty.o", paths[-1])
+    linked = gdyld.run_link(["/usr/bin/clang", "-arch", "x86_64", *paths, "-o", str(many / "linked")], str(many))
+    assert not linked.returncode and not subprocess.run([str(many / "linked")]).returncode, linked.stderr
     assert gate_status([("x", "FAIL"), ("x", "PASS")]) == 1
     assert gate_status([("x", "PASS")]) == 0
     for old in ("LIMIT", "LIMIT-FIXED"):

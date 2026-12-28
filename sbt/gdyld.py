@@ -1261,6 +1261,12 @@ def compile_all(out_dir: str, units: list, link_flags: list, exe: str, host_flag
     err, link_stats = link_objects(out_dir, host, lk)
     return err, stats + link_stats
 
+def run_link(cmd: list[str], out_dir: str) -> Any:
+    """Run a link with its arguments in a response file: thousands of object paths can exceed the system's argument limit."""
+    args = Path(out_dir) / "link_args.txt"
+    args.write_text("\n".join('"%s"' % a.replace("\\", "\\\\").replace('"', '\\"') for a in cmd[1:]) + "\n")
+    return run_timed([cmd[0], "@" + str(args)])
+
 def link_objects(out_dir: str, host: list[str], lk: list[str]) -> tuple[str, list]:
     """Retry an out-of-range Intel link with separately loaded code, retaining ordinary link diagnostics."""
     mode = os.environ.get("GDYLD_LINK_MODE", "auto")
@@ -1270,7 +1276,7 @@ def link_objects(out_dir: str, host: list[str], lk: list[str]) -> tuple[str, lis
     stats = []
     if mode != "split":
         stage("Linking Intel executable")
-        r = run_timed(lk)
+        r = run_link(lk, out_dir)
         stats.append(("link", r.secs, r.rss))
         if not r.returncode: return "", stats
         if mode == "single" or not re.search(r"(?:RIP-relative reference|branch|signed 32-bit displacement) out of range", r.stderr, re.I):
@@ -1279,14 +1285,14 @@ def link_objects(out_dir: str, host: list[str], lk: list[str]) -> tuple[str, lis
     commands, final = native_link.split_commands(lk, lk[3:-2], Path(out_dir), SAN_HOST_FLAGS)
     stage(f"Linking {len(commands)-1} Intel code libraries and host")
     for cmd in [*commands, final]:
-        r = run_timed(cmd)
+        r = run_link(cmd, out_dir)
         label = "link" if cmd is final else os.path.basename(cmd[-1])
         stats.append((label, r.secs, r.rss))
         if r.returncode: return f"split link failed at {label} (exit {r.returncode}): {r.stderr}", stats
     compatibility.publish(plan, {"host": host, "link": final, "original_link": lk, "libraries": len(commands)-1})
     return "", stats
 
-BUILD_NAME = re.compile(r"(?:translated|gen|compatibility\.json|host_link_cmds\.json|compile_stats\.json|RecaskCode\d+\.dylib|(?:host\.cpp|gd_disp\.c|gd_loader\.c)(?:\.o)?|"
+BUILD_NAME = re.compile(r"(?:translated|gen|link_args\.txt|compatibility\.json|host_link_cmds\.json|compile_stats\.json|RecaskCode\d+\.dylib|(?:host\.cpp|gd_disp\.c|gd_loader\.c)(?:\.o)?|"
                         r"(?:bridge|layout|gdyld_gen|swift_gen)\.hpp|gd_flags_\d+\.h|image\d+(?:\.bin|_[\w]+\.c(?:c|pp)?(?:\.o)?))", re.I)
 
 def check_outputs(out_dir: str) -> None:
