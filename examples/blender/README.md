@@ -82,8 +82,8 @@ such as a FATAL stop, is recorded and skipped in a new run (modules1.log and
 so on), so the final error lists every failing step. A candidate built without the modules fails here, and one without the translated Python program fails when it installs the extension.
 Automatic checks skip versions with an attempted marker, including failed
 or interrupted translations. Retry explicitly with build after fixing Recask.
-Download or verification failures retry at the next check. Keep the source
-bundle alongside the translated app for resource lookup. Builds require
+Download or verification failures retry at the next check. Intel.app needs
+nothing else from its directory, so you can move it anywhere. Builds require
 64 GiB free to start and can use more. Retention is manual.
 
 Use the printed directory basename as ID. Promotion runs the test again
