@@ -134,9 +134,14 @@ template<class T> Rec rec_rt() {
   return r;
 }
 
+/* C complex: AAPCS64 passes and returns it as an HFA of two members, SysV by the host compiler's own rule */
+template<class T> struct cplx { static constexpr bool v = false; };
+template<> struct cplx<float _Complex> { static constexpr bool v = true; };
+template<> struct cplx<double _Complex> { static constexpr bool v = true; };
 struct Hfa { int base, n; };
 template<class T> constexpr Hfa hfa() {
   if constexpr (is_vec<T>()) return Hfa{(int)sizeof(T), 1};
+  else if constexpr (cplx<T>::v) return Hfa{(int)sizeof(T) / 2, 2};
   else return Hfa{REC<T>.base, REC<T>.n};
 }
 
@@ -164,11 +169,12 @@ template<class T> constexpr int kind() {
   else if constexpr (__is_pointer(T) || __is_same(T, decltype(nullptr))) return KPTR;
   else if constexpr ((__is_integral(T) || __is_enum(T)) && sizeof(T) <= 8) return KINT;
   else if constexpr (is_vec<T>()) return sizeof(T) == 8 || sizeof(T) == 16 ? KHFA : KBAD;   /* short vector: one V register */
+  else if constexpr (cplx<T>::v) return KHFA;
   else if constexpr (is_rec<T>() && !trivial_for_calls<T>()) return KNTRIV;
   else if constexpr (is_rec<T>() && __is_empty(T)) return KEMPTY;
   else if constexpr (is_rec<T>() && !ct_rec<T>()) return KCLS;
   else if constexpr (is_rec<T>()) return REC<T>.ldbl ? KBAD : !REC<T>.bad ? KHFA : sizeof(T) <= 16 ? KSMALL : KBIG;
-  else return KBAD;                                           /* block pointers, long vectors, __int128, _Complex */
+  else return KBAD;                                           /* long vectors, __int128, long double _Complex */
 }
 
 template<class T> struct is_ref { static constexpr bool v = false; };
@@ -483,7 +489,7 @@ template<class T> T get(Rd& r) {
       uint64_t b = rd_x(r); gobjc_hostify(b); memcpy((void*)&v, &b, 8);
 #endif
     } else if constexpr (k == KEMPTY) {
-    } else die("import parameter type has no AAPCS64 mapping (long vector, va_list, int128, complex)", sizeof(T));
+    } else die("import parameter type has no AAPCS64 mapping (long vector, va_list, int128, long double complex)", sizeof(T));
     return v;
   }
 }

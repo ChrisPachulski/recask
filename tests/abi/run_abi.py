@@ -1,9 +1,8 @@
-"""ABI-route bed: abi_main.c (SecureTransport cipher-suite arrays, whose element type is 2 bytes on arm64 macOS and 4 on
-x86_64) built for x86_64 (native oracle) and arm64 (translated by gdyld). The translated run must MATCH the oracle plain
-and under GDYLD_HEAP_GUARD=1-3072 (every small guest block guarded, so a host write past the guest's buffer stops loudly).
-Also checks Darwin fenv conversion and current-thread pthread_get_stackaddr_np / pthread_get_stacksize_np guest stack
-bounds (including dlsym-only lookup, foreign-thread loud refusal, and an unrouted baseline negative control).
-Prints one line per run and a summary. Run bare: sbtenv/bin/python tests/abi/run_abi.py"""
+"""ABI-route bed: each program is built for x86_64 (the native oracle) and arm64 (translated by gdyld), and the two must MATCH.
+abi_main.c: SecureTransport cipher-suite arrays (2-byte elements on arm64 macOS, 4 on x86_64), plain and with every small guest
+block guarded (GDYLD_HEAP_GUARD=1-3072). Darwin fenv conversion. Current-thread pthread stack bounds, with dlsym-only lookup, a
+foreign-thread loud stop and an unrouted negative control. ffi.c: libffi calls and closures, as ctypes makes them. hostlibs.c:
+LAPACK, curses, libedit, ndbm and others. Prints one line per run and a summary. Run bare: sbtenv/bin/python tests/abi/run_abi.py"""
 ###############
 # imports and constants
 ###############
@@ -24,13 +23,13 @@ GUARD = {"GDYLD_HEAP_GUARD": "1-3072", "GDYLD_CRASH_TRACE": "1"}
 ###############
 # functions
 ###############
-def build(arch: str, name: str = "abi_main") -> tuple[str, str]:
+def build(arch: str, name: str = "abi_main", libs: tuple[str, ...] = ("-framework", "Security", "-framework", "CoreFoundation")) -> tuple[str, str]:
     """(executable, clang errors) for one arch in BUILD/<arch>."""
     d = os.path.join(BUILD, arch)
     os.makedirs(d, exist_ok=True)
     exe = os.path.join(d, name)
-    r = subprocess.run(["clang", "-isysroot", SDK, "-mmacosx-version-min=13", "-O1", "-w", "-arch", arch, os.path.join(HERE, name + ".c"),
-                        "-framework", "Security", "-framework", "CoreFoundation", "-o", exe], capture_output=True, text=True, timeout=300)
+    r = subprocess.run(["clang", "-isysroot", SDK, "-mmacosx-version-min=13.3", "-O1", "-w", "-arch", arch, os.path.join(HERE, name + ".c"),
+                        *libs, "-o", exe], capture_output=True, text=True, timeout=300)
     return exe, r.stderr[-1500:] if r.returncode else ""
 
 def run_exe(argv: list[str], extra: dict[str, str]) -> tuple[int, str, str]:
@@ -40,6 +39,20 @@ def run_exe(argv: list[str], extra: dict[str, str]) -> tuple[int, str, str]:
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return -999, "", "TIMEOUT"
+
+def native_and_translated(name: str, libs: tuple[str, ...]) -> tuple[str, str]:
+    """(match line, translated executable) for one program built with these libraries."""
+    (fx, ex), (fa, ea) = build("x86_64", name, libs), build("arm64", name, libs)
+    if ex or ea: raise SystemExit(ex + ea)
+    res = gdyld.translate(fa, os.path.join(BUILD, "gdyld_" + name), SDK)
+    if res["error"] or res["unsupported"]: raise SystemExit(res["error"] or str(res["unsupported"]))
+    want = run_exe([fx], {})
+    if want[0]: raise SystemExit("%s oracle failed: %s" % (name, want))
+    return match_line(name, want, run_exe([res["exe"]], {})), res["exe"]
+
+def stop_line(name: str, got: tuple[int, str, str], message: str) -> str:
+    """'PASS|FAIL name' for a translated run that must stop with exit 70 and this message."""
+    return "%s %s exit %d%s" % ("PASS" if got[0] == 70 and message in got[2] else "FAIL", name, got[0], "" if message in got[2] else " | stderr %s" % got[2][-900:])
 
 def match_line(name: str, want: tuple[int, str, str], got: tuple[int, str, str]) -> str:
     """'PASS|FAIL name ...' for a translated run against the native oracle."""
@@ -114,6 +127,10 @@ PS_GOT = run_exe([PS_OFF["exe"]], {})
 PS_CAUGHT = PS_GOT[0] != 0 and "local outside [low, top)" in PS_GOT[1]
 ROWS.append("%s pthread_stack negative control (routes off) exit %d%s" % (
     "PASS" if PS_CAUGHT else "FAIL", PS_GOT[0], "" if PS_CAUGHT else f" | stdout {PS_GOT[1]!r} | stderr {PS_GOT[2][-400:]!r}"))
+LINE, FFI = native_and_translated("ffi", ("-lffi",))
+ROWS += [LINE, stop_line("ffi host long double", run_exe([FFI, "ldbl"], {}), "ffi_call to a host long double function"),
+         stop_line("ffi untyped guest code", run_exe([FFI, "code"], {}), "guest code passed to native code through libffi")]
+ROWS.append(native_and_translated("hostlibs", ("-framework", "Accelerate", "-lcurses", "-lpanel", "-ledit"))[0])
 gdyld.ABI_ROUTE = {}                                           # negative control: the guarded run must stop at the overflow
 OFF = gdyld.translate(GUEST, os.path.join(BUILD, "gdyld_noroute"), SDK)
 GOT = run_exe([OFF["exe"]], GUARD)

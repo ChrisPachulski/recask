@@ -79,7 +79,7 @@ int main(void) {
     subprocess.run([str(exe)], check=True)
 
 def darwin_thread_self(tmp: Path) -> None:
-    """Compare Darwin's inline thread lookup on two threads and reject escaping TSD pointers."""
+    """Compare Darwin's inline thread lookup on two threads and reject other TSD slots."""
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
     md.detail = True
     raw = struct.pack("<4I", 0xd53bd068, 0x927df108, 0xf9400108, 0xd65f03c0)
@@ -88,19 +88,34 @@ def darwin_thread_self(tmp: Path) -> None:
     assert not unsupported and "%%gs:0" in lifted
     for entry in (0x1004, 0x1008):
         assert recompile.lift_function(insns, set(), "resume", [entry])[1]
-    for word in (0xf9400100, 0xf9400508):
+    for word in (0xf9400508, 0xf9400500, 0xf9400120, 0xb9400100, 0xf940011f):   # slot 1 (twice), another base, 32 bits, xzr
         other = list(md.disasm(raw[:8] + struct.pack("<I", word) + raw[12:], 0x1000))
         assert recompile.lift_function(other, set(), "escape")[1]
+    # mimalloc's outlined helper loads into x0 and leaves the slot array's address in x8.
+    split = list(md.disasm(raw[:8] + struct.pack("<I", 0xf9400100) + raw[12:], 0x1000))
+    pair, unsupported, *_ = recompile.lift_function(split, set(), "thread_base")
+    assert not unsupported
+    for entry in (0x1004, 0x1008):
+        assert recompile.lift_function(split, set(), "resume", [entry])[1]
     src = tmp / "thread_self.c"
-    src.write_text(recompile.C_PRELUDE + lifted + """
+    src.write_text(recompile.C_PRELUDE + lifted + pair + """
+#include <errno.h>
 #include <pthread.h>
+void gd_die(const char *what, uint64_t a) { (void)what; (void)a; __builtin_trap(); }
+static pthread_key_t key;
 static void *verify(void *unused) {
     CPU c={0};
     thread_self(&c);
-    return (void *)(uintptr_t)(c.X[8] != (uintptr_t)pthread_self());
+    if (c.X[8] != (uintptr_t)pthread_self()) return (void *)1;
+    c.X[8] = 0;
+    thread_base(&c);
+    void **slots = (void **)c.X[8];
+    pthread_setspecific(key, &c);
+    return (void *)(uintptr_t)(c.X[0] != (uintptr_t)pthread_self() || slots[key] != &c || slots[1] != (void *)&errno);
 }
 int main(void) {
     pthread_t t;
+    if (pthread_key_create(&key, NULL)) return 2;
     void *result=NULL;
     return verify(NULL)!=NULL || pthread_create(&t,NULL,verify,NULL) || pthread_join(t,&result) || result!=NULL;
 }
@@ -108,6 +123,56 @@ int main(void) {
     exe = tmp / "thread_self"
     subprocess.run(["clang", "-arch", "x86_64", *gdyld.CHUNK_CFLAGS, str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+def wait_for_event(tmp: Path) -> None:
+    """Run a contended WFE spin lock on two threads. A WFE that blocks hangs and a lost store changes the count."""
+    md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    md.detail = True
+    asm = tmp / "wfe.s"
+    asm.write_text("""mov w3, #1
+again: mov w2, wzr
+casa w2, w3, [x0]
+cbz w2, locked
+wfe
+b again
+locked: ldr x4, [x1]
+add x4, x4, #1
+str x4, [x1]
+stlr wzr, [x0]
+ret
+""")
+    obj = tmp / "wfe.o"
+    subprocess.run(["clang", "-arch", "arm64", "-c", str(asm), "-o", str(obj)], check=True)
+    dump = subprocess.run(["otool", "-t", "-X", str(obj)], check=True, capture_output=True, text=True).stdout
+    raw = b"".join(struct.pack("<I", int(w, 16)) for line in dump.splitlines() for w in line.split() if len(w) == 8)
+    insns = list(md.disasm(raw, 0x1000))
+    assert "wfe" in [i.mnemonic for i in insns] and len(insns) == 11
+    lifted, unsupported, *_ = recompile.lift_function(insns, set(), "locked_add")
+    assert not unsupported
+    src = tmp / "wfe.c"
+    src.write_text(recompile.C_PRELUDE + lifted + """
+#include <pthread.h>
+static uint32_t lock;
+static uint64_t count;
+static void *work(void *unused) {
+    for (int i=0; i<200000; i++) {
+        CPU c={0};
+        c.X[0] = (uintptr_t)&lock;
+        c.X[1] = (uintptr_t)&count;
+        locked_add(&c);
+    }
+    return unused;
+}
+int main(void) {
+    pthread_t t[2];
+    for (int i=0; i<2; i++) if (pthread_create(&t[i], NULL, work, NULL)) return 2;
+    for (int i=0; i<2; i++) if (pthread_join(t[i], NULL)) return 3;
+    return lock || count != 400000;
+}
+""")
+    exe = tmp / "wfe"
+    subprocess.run(["clang", "-arch", "x86_64", *gdyld.CHUNK_CFLAGS, str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True, timeout=60)
 
 def objc_header_scan(tmp: Path) -> None:
     """Scan original ObjC headers before adding generated C declarations for the host."""
@@ -295,7 +360,9 @@ def checks(tmp: Path) -> None:
     leaf_dispatch(tmp)
     cross_chunk(tmp)
     darwin_thread_self(tmp)
+    wait_for_event(tmp)
     subprocess.run([sys.executable, str(Path(__file__).with_name("run_i8mm.py"))], check=True)
+    subprocess.run([sys.executable, str(Path(__file__).with_name("run_fcvtxn.py"))], check=True)
     subprocess.run([sys.executable, str(Path(__file__).with_name("run_incremental.py"))], check=True)
     subprocess.run([sys.executable, str(ROOT / "tests/perf/check_perf_gate.py")], check=True)
     objc_header_scan(tmp)

@@ -33,6 +33,7 @@
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <fts.h>
+#include <semaphore.h>
 #include <CommonCrypto/CommonDigest.h>
 
 typedef void (*gfn)(CPU*);
@@ -422,6 +423,10 @@ static const VecRec GD_VECREC[] = {{nullptr, nullptr}}; static const int GD_NVEC
 #define GD_TYPED(nm, p) gmd::typed(nm, p)
 #else
 #define GD_TYPED(nm, p) nullptr
+#endif
+#include "gffi.hpp"
+#ifdef GD_NO_UI_GUARD
+#include "gmetal.hpp"
 #endif
 #include "gbridge_specials.hpp"
 #include "gbridge_main.hpp"

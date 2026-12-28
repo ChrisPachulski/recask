@@ -27,7 +27,7 @@ from gdyld_load import (GUESTRT as GUESTRT, LIBOBJC, LIBUNWIND, MASK64, code_sec
                         section_symbols, stub_gots, tlv_info, vm_bytes as vm_bytes)
 from gdyld_hdr import (BASE_HEADERS as BASE_HEADERS, BUILD_JOBS, CLANG, CLANGXX, EXTRA_DECLS,
                        HOST_LANG as HOST_LANG, NOESCAPE as NOESCAPE,
-                       TRAIL_ATTR_RE as TRAIL_ATTR_RE, c_prototypes as c_prototypes,
+                       TRAIL_ATTR_RE as TRAIL_ATTR_RE, C_HEADERS, c_prototypes as c_prototypes,
                        c_view_header, compiling_types, declared_names as declared_names,
                        framework_headers as framework_headers, host_libs as host_libs,
                        include_lines, objc_fnparams, objc_variadics, objc_vecrecs,
@@ -102,7 +102,8 @@ LDBL_MATH = {"acosl", "asinl", "atanl", "atan2l", "cosl", "sinl", "tanl", "acosh
              "ilogbl", "scalbnl", "scalblnl", "cbrtl", "fabsl", "hypotl", "powl", "sqrtl", "erfl", "erfcl", "lgammal",
              "tgammal", "ceill", "floorl", "nearbyintl", "rintl", "lrintl", "llrintl", "roundl", "lroundl", "llroundl",
              "truncl", "fmodl", "remainderl", "remquol", "copysignl", "nanl", "nextafterl", "nexttowardl", "fdiml", "fmaxl",
-             "fminl", "fmal"}                                          # Apple arm64: long double == double, these are the double functions
+             "fminl", "fmal", "cabsl", "cargl", "cimagl", "creall", "conjl", "cprojl", "cexpl", "clogl", "cpowl", "csqrtl", "csinl", "ccosl",
+             "ctanl", "casinl", "cacosl", "catanl", "csinhl", "ccoshl", "ctanhl", "casinhl", "cacoshl", "catanhl"}   # Apple arm64: long double == double, these are the double functions
 LDBL_ALIAS = {"strtold": "strtod", "wcstold": "wcstod", "strtold_l": "strtod_l", "wcstold_l": "wcstod_l", "nexttowardl": "nextafter"}
 HOST_LINK = ["-lobjc", "-lffi"]                                        # gobjc.hpp: the ObjC runtime and typed closures
 SPECIAL = {"_printf": "sp_printf", "_fprintf": "sp_fprintf", "_vprintf": "sp_vprintf", "_vfprintf": "sp_vfprintf",
@@ -118,10 +119,15 @@ SPECIAL = {"_printf": "sp_printf", "_fprintf": "sp_fprintf", "_vprintf": "sp_vpr
            "_setjmp": "sp_setjmp", "__setjmp": "sp__setjmp", "_sigsetjmp": "sp_sigsetjmp", "_longjmp": "sp_longjmp",
            "__longjmp": "sp__longjmp", "_siglongjmp": "sp_siglongjmp", "__tlv_atexit": "sp_tlv_atexit", "_exit": "sp_exit",
            "__dyld_find_unwind_sections": "sp_find_unwind", "__dyld_register_func_for_remove_image": "sp_nop",
+           "__dyld_register_func_for_add_image": "sp_add_image",
            "_dladdr": "sp_dladdr", "_snprintf_l": "sp_snprintf_l", "_asprintf_l": "sp_asprintf_l",
            "_sscanf_l": "sp_sscanf_l", "_syslog$DARWIN_EXTSN": "sp_syslog",   # guest images never unload
            "___cxa_atexit": "sp_cxa_atexit", "___udivti3": "sp_udivti3", "___umodti3": "sp_umodti3",
-           "___divti3": "sp_divti3", "___modti3": "sp_modti3",                # compiler-rt 128-bit division: no header prototype
+           "___divti3": "sp_divti3", "___modti3": "sp_modti3", "___floattidf": "sp_floattidf",   # compiler-rt 128-bit integers: no header prototype
+           "_sem_open": "sp_sem_open", "_shm_open": "sp_shm_open", "_tparm": "sp_tparm",   # variadic
+           "_ffi_prep_cif": "gffi::sp_prep_cif", "_ffi_prep_cif_var": "gffi::sp_prep_cif_var", "_ffi_call": "gffi::sp_call",   # gffi.hpp
+           "_ffi_closure_alloc": "gffi::sp_closure_alloc", "_ffi_closure_free": "gffi::sp_closure_free",
+           "_ffi_prep_closure_loc": "gffi::sp_prep_closure",
            "_objc_msgSend": "sp_objc_msgSend", "_objc_msgSendSuper2": "sp_objc_msgSendSuper2",   # typed from the runtime
            "_objc_msgSendSuper": "sp_objc_msgSendSuper", "_objc_retainBlock": "sp_objc_retainBlock",
            "__Block_copy": "sp_Block_copy", "__Block_object_assign": "sp_Block_object_assign",    # guest blocks become host blocks
@@ -187,6 +193,8 @@ UI_SYM_RE = re.compile(r"_(CGS|SLS|CGDisplay|CGMainDisplayID|CGGetActiveDisplayL
                        r"CGConfigure|CGBeginDisplay|CGCompleteDisplay|CGCancelDisplay|CGAcquireDisplay|CGSetDisplay|CGRestore|"
                        r"CGRequestScreen|CGPreflightScreen|CVDisplayLink|CVMetal|NSApplication|NSBeep|NSRectFill|"
                        r"CFUserNotification)")                         # window server, displays, GPU; CF modal alerts (assert reporters)
+NO_GPU = {"_MTLCreateSystemDefaultDevice": "sp_no_gpu_device", "_MTLCopyAllDevices": "sp_no_gpu_devices"}   # translate(no_gpu=True)
+METAL = {"_MTLCreateSystemDefaultDevice": "sp_metal_device", "_MTLCopyAllDevices": "sp_metal_devices"}      # translate(ui_guard=False)
 UI_RECV = {"_objc_alloc", "_objc_alloc_init", "_objc_allocWithZone", "_objc_opt_new", "_objc_opt_self", "_objc_opt_class",
            "_objc_opt_isKindOfClass", "_objc_opt_respondsToSelector"}   # receiver in x0: an AppKit/Metal class stops (gobjc ui_check)
 PRELUDE_BASE = "#define GUEST_BASE 0x200000000ULL"
@@ -1020,6 +1028,12 @@ def ui_import(lib: str, name: str) -> bool:
     """True for a host import that reaches the window server, AppKit UI or the GPU (gbridge sp_ui_stop: a loud stop, never called)."""
     return bool(UI_LIB_RE.search(lib or "") or UI_SYM_RE.match(name))
 
+def device_entries(host_binds: list, keys: dict, no_gpu: bool) -> dict[tuple, tuple[str, str, str]]:
+    """Import key -> bridge entry for Metal's two device queries: no device (gbridge sp_no_gpu_*), or the real ones with gmetal.hpp's shader support (sp_metal_*)."""
+    table, kind = (NO_GPU, "no-gpu") if no_gpu else (METAL, "metal")
+    return {keys[n]: ("GD_S(%s, %s)" % (table[n[1]], json.dumps(n[1])), kind, "")
+            for _a, n, _ad, _w in host_binds if n[1] in table and "/Metal.framework/" in (n[0] or "")}
+
 def bridge_entry(key: tuple, declared: set, k: int, lib_path: str, weak: bool, v8idx: dict | None = None,
                  protos: dict | None = None, noesc: dict | None = None, ui: bool = False, fns: frozenset = frozenset()) -> tuple[str, str, str]:
     """(C++ table entry, class, declaration) for host import k = (install name, symbol). A $-suffixed variant is called by its exact symbol through an asm label (the link fails if the x86-64 host lacks it); Apple-arm64 long double math is the double math, with no host function of the guest's type; a per-library symbol is looked up in lib_path at start; a weakly bound one is redeclared weak_import (its absence reads as NULL). protos (V8 builds): C functions are named through their C type (fn_ref)."""
@@ -1032,6 +1046,9 @@ def bridge_entry(key: tuple, declared: set, k: int, lib_path: str, weak: bool, v
         return ("GD_S(gd_uia_%d, %s)" % (k, lit), "prototype+ui-check",
                 "static void gd_uia_%d(CPU* c, int k) { go::ui_check(c->X[0], ENT[k].name); Gen<&::%s>::call(c, k); }" % (k, base0))
     if name in SPECIAL: return "GD_S(%s, %s)" % (SPECIAL[name], lit), "special", ""
+    if not lib and base0 in declared and base0 in fns and re.match(r"_rl_|_readline$", name):   # libedit: the guest's hook variables (gbridge RlSwap)
+        return ("GD_RL(gd_rl_%d, %s, %s)" % (k, base0, lit), "prototype",
+                "static void gd_rl_%d(CPU* c, int k) { RlSwap s; Gen<&::%s>::call(c, k); }" % (k, base0))
     if not lib and name == "__FE_DFL_ENV": return "GD_E(gd_default_env, %s)" % lit, "arm-fenv", ""
     if not lib and name == "__FE_DFL_DISABLE_DENORMS_ENV": return "GD_E(gd_flush_env, %s)" % lit, "arm-fenv", ""
     if not lib and name in DARWIN_ROUTE and base0 in declared:
@@ -1295,8 +1312,10 @@ def link_host_file(out_dir: str, rel: str, target: str) -> None:
     os.symlink(target, dest)
 
 def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = None, ui_guard: bool = True,
-              extra_dylibs: list[str] | None = None, *, host_only: bool = False, require_supported: bool = False) -> dict:
-    """Load, link, lift and build one guest program (plus optional dlopen extra_dylibs) into a native x86-64 executable."""
+              extra_dylibs: list[str] | None = None, *, host_only: bool = False, require_supported: bool = False,
+              no_gpu: bool = False) -> dict:
+    """Load, link, lift and build one guest program (plus optional dlopen extra_dylibs) into a native x86-64 executable; no_gpu: the guard stays on and Metal's device queries find no device."""
+    if no_gpu and not ui_guard: raise ValueError("no_gpu needs the UI guard on")
     host_extra = host_extra or {}
     os.makedirs(out_dir, exist_ok=True)
     check_outputs(out_dir)
@@ -1326,6 +1345,8 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     exts = [(e, ks) for e, ks in ((e, frozenset(keys[n] for _a, n, _ad, _w in host_binds if e.LIB_RE.search(n[0] or "")))
                                   for e in EXTENSIONS) if ks]       # (extension, the import keys it bridges)
     report.append("UI guard: %s" % ("on (headless)" if ui_guard else "OFF (runner option: window and GPU allowed)"))
+    gpu_ents = device_entries(host_binds, keys, no_gpu) if no_gpu or not ui_guard else {}
+    if no_gpu: report.append("no GPU: Metal device queries answered with no device: %s" % (", ".join(sorted(n for _l, n in gpu_ents)) or "none imported"))
     host_binds = [(a, keys[n], ad, w) for a, n, ad, w in host_binds]
     names = sorted(set(keys.values()))
     weak = {n for _a, n, _ad, w in host_binds if w}
@@ -1336,9 +1357,10 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     vecs = objc_vecrecs(sdk, umbrellas) if LIBOBJC in libs else []
     hdrs = umbrellas + simd_math_header(sdk, {n[1][1:] for n in names})
     declared, usable = declared_names(sdk, hdrs)
-    wanted = {n[1][1:].partition("$")[0] for n in names if n[1].startswith("_")} - declared
+    wanted = {n[1][1:].partition("$")[0] for n in names if n[1].startswith("_")}
+    wanted = (wanted | {n[:-1] for n in wanted & LDBL_MATH}) - declared
     lapack = ["-DACCELERATE_NEW_LAPACK"] if any("$NEWLAPACK" in n[1] for n in names) else []
-    cview = c_view_header(sdk, [h for h in hdrs if h not in usable and not os.path.isabs(h)], wanted, lapack) if wanted else []
+    cview = c_view_header(sdk, [h for h in hdrs if h not in usable and not os.path.isabs(h)] + C_HEADERS, wanted, lapack + ["-D_XOPEN_SOURCE_EXTENDED"]) if wanted else []
     if cview: hdrs += cview; declared, usable = declared_names(sdk, hdrs)
     allp, gone = header_facts(sdk, BASE_HEADERS + [h for h in usable if h not in BASE_HEADERS])
     declared = declared - {n[1][1:] for n in names if n[1][1:] in gone}  # an import the SDK marks unavailable: resolved by name
@@ -1348,7 +1370,7 @@ def translate(exe_path: str, out_dir: str, sdk: str, host_extra: dict | None = N
     ext_out = [e.prepare(names, ks, out_dir, sdk) for e, ks in exts]   # (key -> entry, host flags, report) per extension
     report += [ln for _e, _f, rep in ext_out for ln in rep]
     bridge, classes = bridge_hpp(names, declared, {lib: p for lib, (_h, p) in extra.items()}, weak, v8idx, protos, noesc, ui, frozenset(allp),
-                                 {k: v for ents, _f, _r in ext_out for k, v in ents.items()})
+                                 {**{k: v for ents, _f, _r in ext_out for k, v in ents.items()}, **gpu_ents})
     imported = {key[1] for key in names}
     dlt = [] if v8 else [n for n in dl_named(images, set(allp) - gone) if n not in noesc and "_" + n not in imported]
     bridge += dltyped_hpp(dlt)

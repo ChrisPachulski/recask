@@ -405,7 +405,7 @@ func expect(_ condition: Bool, _ message: String) {
             waitForJob()
             expect(session.status == "Review findings", "findings fixture should report Review findings, got \(session.status)")
             expect(session.report != nil && FileManager.default.fileExists(atPath: session.report!.path), "findings report missing")
-            expect(session.detail.contains("1 unsupported") && session.detail.contains("wfe 1"), "findings summary missing wfe: \(session.detail)")
+            expect(session.detail.contains("1 unsupported") && session.detail.contains("mrs 1"), "findings summary missing mrs: \(session.detail)")
             expect(session.detail.contains("Host bridge compiled"), "findings summary missing host check: \(session.detail)")
 
             // 4. Build stopped before publish (unsupported instructions, primary diagnostic first + full log preserved)

@@ -27,6 +27,13 @@ int main(int argc, char** argv) {
     else if (!strcmp(w, "probe_alloc")) printf("REACHED %p\n", (void*)[NSColor alloc]);  // benign, through objc_alloc
     else if (!strcmp(w, "mtl")) printf("REACHED %p\n", (void*)MTLCreateSystemDefaultDevice());
     else if (!strcmp(w, "mtlall")) printf("REACHED %p\n", (void*)MTLCopyAllDevices());
+    else if (!strcmp(w, "nogpu")) {                                     // no_gpu build only: both queries, then the array is used and freed
+      id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+      NSArray* all = MTLCopyAllDevices();
+      printf("device %d array %d count %lu", dev != nil, [all isKindOfClass:[NSArray class]], (unsigned long)all.count);
+      [all release];
+      printf(" again %d\n", MTLCreateSystemDefaultDevice() != nil);
+    }
     else if (!strcmp(w, "app")) printf("REACHED %p\n", (void*)[NSApplication sharedApplication]);
     else if (!strcmp(w, "appmain")) printf("REACHED %d\n", NSApplicationMain(argc, (const char**)argv));
     else if (!strcmp(w, "win")) printf("REACHED %p\n", (void*)[NSWindow alloc]);

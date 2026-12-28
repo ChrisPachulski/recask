@@ -147,6 +147,8 @@ def lift(ins: Any, fstarts: set, calls: set) -> str:
     if m in ("nop", "hint", "yield", "prfm", "prfum", "pacibsp", "autibsp", "isb", "pfm", "autia1716", "autib1716",
              "pacia1716", "pacib1716"):                                # hints and prefetches: no architectural effect
         return ";"
+    if m == "wfe":                                                     # Arm lets it complete with no event: guest loops recheck
+        return "__builtin_ia32_pause();"
     if m == "udf":                                                     # permanently undefined: SIGILL, as on arm64
         return "__builtin_trap();"
     if trap_kind(ins) == "sve":                                        # only behind a runtime SVE/SME test the x86 host answers "no"
@@ -620,8 +622,8 @@ def nan_groups(body: list[tuple[int, str]], insns: list, joins: set) -> tuple[li
         for n, t in zip(run, fast): out[code[n]] = (n, "  " + t)
     return out, saved
 
-def darwin_self_read(insns: list, n: int, joins: set) -> int | None:
-    """Recognize a non-escaping Darwin TSD slot-zero load with no entry into its interior."""
+def darwin_self_read(insns: list, n: int, joins: set) -> tuple[int, int] | None:
+    """(pointer register, loaded register) of a Darwin TSD slot-zero load with no entry into its interior."""
     if n + 2 >= len(insns): return None
     first, mask, load = insns[n:n+3]
     if mask.address != first.address + 4 or load.address != first.address + 8: return None
@@ -631,8 +633,9 @@ def darwin_self_read(insns: list, n: int, joins: set) -> int | None:
     if word & ~31 != 0xd53bd060 or rd_index == 31: return None
     pair = rd_index << 5 | rd_index
     if int.from_bytes(mask.bytes, "little") != 0x927df000 | pair: return None
-    if int.from_bytes(load.bytes, "little") != 0xf9400000 | pair: return None
-    return rd_index
+    word = int.from_bytes(load.bytes, "little")
+    if word & ~31 != 0xf9400000 | rd_index << 5 or word & 31 == 31: return None
+    return rd_index, word & 31
 
 def lift_function(insns: list, fstarts: set, cname: str, resume: list | None = None,
                   read: Any = None, inside: bool = True, regs: bool = True, stubs: dict | None = None,
@@ -688,9 +691,12 @@ def lift_function_x(insns: list, fstarts: set, cname: str, resume: list | None =
         try:
             if n <= self_end:
                 body.append((n, "  ;"))
-            elif bm == "mrs" and not fallback and (slot := darwin_self_read(insns, n, joins)) is not None:
+            elif bm == "mrs" and not fallback and (slots := darwin_self_read(insns, n, joins)) is not None:
                 # Darwin stores pthread_self in TSD slot zero, addressed through GS on Intel.
+                base, slot = slots                                     # a base that survives the load: tsd[] inside the host's pthread
                 body.append((n, '  { uint64_t _self; __asm__ volatile("movq %%gs:0,%0" : "=r"(_self) :: "memory"); '
+                             + ("" if base == slot else 'if (*(uint64_t*)(_self + 224) != _self) gd_die("unknown Intel thread data layout at", 0x%xULL); '
+                                % ins.address + wr("x", base, 64, "_self + 224") + " ")
                              + wr("x", slot, 64, "_self") + ' }'))
                 self_end = n + 2
             elif bm == "ret":

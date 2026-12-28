@@ -2,6 +2,7 @@
 // libraries; argv[1] "outside" dlopens libdlc, an arm64 image outside the load graph (translated-only case).
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 
 extern int dla_counter;
 int dla_add(int, int);
+int dlz_call(int);
 int main_export(int x) { return x * 3; }                      // exported by the executable (dlopen(NULL) / dlsym)
 int main_data = 77;
 
@@ -26,6 +28,18 @@ static void* open_named(const char* nm) {
   return h;
 }
 
+static void on_image(const struct mach_header* mh, intptr_t slide) {   // run the functions listed in __DATA,dlctor, as USD does with its own section
+  const struct load_command* lc = (const struct load_command*)((const struct mach_header_64*)mh + 1);
+  for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command*)((const char*)lc + lc->cmdsize)) {
+    if (lc->cmd != LC_SEGMENT_64) continue;
+    const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+    const struct section_64* s = (const struct section_64*)(sg + 1);
+    for (uint32_t j = 0; j < sg->nsects; j++)
+      if (!strncmp(s[j].sectname, "dlctor", 16))
+        for (uint64_t k = 0; k < s[j].size / 8; k++) ((void (**)(void))(s[j].addr + slide))[k]();
+  }
+}
+
 int main(int argc, char** argv) {
   char exe[1024]; uint32_t n = sizeof exe;
   _NSGetExecutablePath(exe, &n);
@@ -37,6 +51,9 @@ int main(int argc, char** argv) {
     printf("outside: %s | %s\n", h ? "loaded" : "NULL", e ? e : "(no error)");
     return 0;
   }
+  if (argc > 1 && !strcmp(argv[1], "lazy")) return dlz_call(1);
+  printf("absent lazy function, not called: %d\n", dlz_call(0));
+  _dyld_register_func_for_add_image(on_image);
   void* h1 = open_named("@rpath/libdla.dylib");
   void* h2 = dlopen(abs, RTLD_LAZY);
   printf("dlopen(absolute path): %s\n", h2 ? "ok" : "NULL");
@@ -73,6 +90,10 @@ int main(int argc, char** argv) {
   if (z) printf("host dlclose: %d\n", dlclose(z));
   void* hh = dlopen("@loader_path/libdlh.dylib", RTLD_LAZY);         // a host image next to the executable
   printf("host image by @loader_path: %s, dlh_value %d\n", hh ? "ok" : "NULL", hh && dlsym(hh, "dlh_value") ? *(int*)dlsym(hh, "dlh_value") : -1);
+  void* hp = open_named("@loader_path/plug/libdlp.dylib");           // plugins: libdlq reaches libdlp only as a loaded install name
+  void* hq = open_named("@loader_path/plug/libdlq.dylib");
+  int (*qv)(void) = hq ? (int (*)(void))dlsym(hq, "dlq_value") : NULL;
+  printf("plugin bound to a loaded install name: %d, same libdlp %d\n", qv ? qv() : -1, hp && hq && dlsym(hq, "dlp_opened") == dlsym(hp, "dlp_opened"));
   void* no = dlopen("libnope_gdyld.dylib", RTLD_LAZY);
   printf("missing library: %s, dlerror set %d\n", no ? "loaded" : "NULL", dlerror() != NULL);
   at_sym("dla_add", (const void*)dla_add);

@@ -1,6 +1,37 @@
 /* gbridge_specials.hpp: hand-written host bridges for varargs, setjmp/longjmp, dlopen/dlsym, signals, fts, threads and TLV (included by gbridge.hpp). */
 static void sp_undeclared(CPU*, int k) { die_name("call to a host import with no header prototype (no bridge)", ENT[k].name); }
 static void sp_ui_stop(CPU*, int k) { die_name("blocked window-server / AppKit-UI / GPU entry point (headless translation)", ENT[k].name); }
+/* gdyld translate(no_gpu=True): Metal's device queries answer as on a Mac with no GPU; every other UI and GPU call still stops */
+static pthread_once_t no_gpu_once = PTHREAD_ONCE_INIT;
+static void no_gpu_note() {
+  pthread_once(&no_gpu_once, [] { fprintf(stderr, "gdyld: no GPU (built with no_gpu=True): Metal device queries find no device\n"); fflush(stderr); });
+}
+static void sp_no_gpu_device(CPU* c, int) { no_gpu_note(); c->X[0] = 0; }
+static void sp_no_gpu_devices(CPU* c, int k) {               /* an empty NSArray the caller owns */
+  no_gpu_note();
+  Class k_array = objc_getClass("NSArray");
+  id none = k_array ? ((id (*)(Class, SEL))objc_msgSend)(k_array, sel_registerName("new")) : nullptr;
+  if (!none) die_name("no empty NSArray for", ENT[k].name);
+  c->X[0] = (uint64_t)(uintptr_t)none;
+}
+#ifdef GD_NO_UI_GUARD
+/* gdyld translate(ui_guard=False): the real devices, watched for shaders that read colour attachments (gmetal.hpp) */
+static void* metal_query(int k, const char* name) {
+  void* f = dlsym(RTLD_DEFAULT, name);
+  if (!f) die_name("Metal is not loaded for", ENT[k].name);
+  return f;
+}
+static void sp_metal_device(CPU* c, int k) {
+  id dev = ((id (*)())metal_query(k, "MTLCreateSystemDefaultDevice"))();
+  gm::install(dev);
+  c->X[0] = (uint64_t)(uintptr_t)dev;
+}
+static void sp_metal_devices(CPU* c, int k) {
+  id all = ((id (*)())metal_query(k, "MTLCopyAllDevices"))();
+  for (unsigned long i = 0, n = all ? gm::msg<unsigned long>(all, "count") : 0; i < n; i++) gm::install(gm::msg<id>(all, "objectAtIndex:", i));
+  c->X[0] = (uint64_t)(uintptr_t)all;
+}
+#endif
 static void sp_trap(CPU*, int k) { die_name("unsupported control transfer (ucontext, vfork, or C++ EH without the guest runtime)", ENT[k].name); }
 
 /* setjmp family: the guest jmp_buf (192 bytes) holds x19..x29, the return address, sp, d8..d15, the signal mask and
@@ -150,6 +181,7 @@ static void sp_udivti3(CPU* c, int) { ret128(c, u128(c, 0) / u128(c, 2)); }
 static void sp_umodti3(CPU* c, int) { ret128(c, u128(c, 0) % u128(c, 2)); }
 static void sp_divti3(CPU* c, int) { ret128(c, (unsigned __int128)((__int128)u128(c, 0) / (__int128)u128(c, 2))); }
 static void sp_modti3(CPU* c, int) { ret128(c, (unsigned __int128)((__int128)u128(c, 0) % (__int128)u128(c, 2))); }
+static void sp_floattidf(CPU* c, int) { memset(&c->V[0], 0, 16); c->V[0].f64[0] = (double)(__int128)u128(c, 0); }
 static void sp_stub_binder(CPU*, int) { die("dyld_stub_binder reached: gdyld binds lazy pointers eagerly", 0); }
 static void sp_stack_chk_fail(CPU*, int) { die("guest stack smashing detected (__stack_chk_fail)", 0); }
 static void sp_printf(CPU* c, int) { RET(gvfprintf(stdout, S(c->X[0]), VA(c->SP))); }
@@ -186,7 +218,9 @@ static void sp_vsnprintf_chk(CPU* c, int) { RET(snprintf_chk((char*)c->X[0], (si
 static char gd_exe_path[PATH_MAX];                            /* realpath of the running translated executable */
 static char gd_exe_dir[PATH_MAX];                             /* directory of gd_exe_path */
 static char gd_apple_exe[PATH_MAX + 32];                      /* executable_path=... entry when packaged in a .app */
-static bool gd_bundle_mode;                                   /* true when <exe_dir>/../Resources/recask/image0.bin exists */
+static char gd_image_dir[PATH_MAX];                           /* the images of a packaged program */
+static bool gd_bundle_mode;                                   /* true when gd_image_dir holds image0.bin: <exe_dir>/../Resources/recask, or for a
+                                                                 helper program at its original place in the .app, Contents/Resources/recask/<name> */
 static void gd_init_paths();                                  /* called at start of main() before guest images load */
 static void sp_NSGetExecutablePath(CPU* c, int) {            /* the guest executable's path, or the live .app path when packaged */
   const char* ep = gd_bundle_mode && gd_exe_path[0] ? gd_exe_path : IMG[0].path;
@@ -213,6 +247,19 @@ static void sp_scanf(CPU* c, int) { RET(gscan(nullptr, stdin, S(c->X[0]), VA(c->
 static void sp_vscanf(CPU* c, int) { RET(gscan(nullptr, stdin, S(c->X[0]), VA(c->X[1]))); }
 static void sp_open(CPU* c, int) { RET(open(S(c->X[0]), (int)c->X[1], (int)VA(c->SP)[0])); }
 static void sp_openat(CPU* c, int) { RET(openat((int)c->X[0], S(c->X[1]), (int)c->X[2], (int)VA(c->SP)[0])); }
+static void sp_sem_open(CPU* c, int) {                        /* mode and value are there only with O_CREAT */
+  int fl = (int)c->X[1];
+  const uint64_t* va = VA(c->SP);
+  c->X[0] = (uint64_t)(uintptr_t)(fl & O_CREAT ? sem_open(S(c->X[0]), fl, (int)va[0], (unsigned)va[1]) : sem_open(S(c->X[0]), fl));
+}
+static void sp_shm_open(CPU* c, int) { RET(shm_open(S(c->X[0]), (int)c->X[1], (int)VA(c->SP)[0])); }
+static void sp_tparm(CPU* c, int) {                           /* curses: up to nine long parameters */
+  using F = char* (*)(const char*, ...);
+  static F real = (F)dlsym(RTLD_DEFAULT, "tparm");
+  if (!real) die_name("symbol not found in the host", "_tparm");
+  const uint64_t* v = VA(c->SP);
+  c->X[0] = (uint64_t)(uintptr_t)real(S(c->X[0]), (long)v[0], (long)v[1], (long)v[2], (long)v[3], (long)v[4], (long)v[5], (long)v[6], (long)v[7], (long)v[8]);
+}
 static void sp_fcntl(CPU* c, int) { RET(fcntl((int)c->X[0], (int)c->X[1], (long)VA(c->SP)[0])); }
 static void sp_ioctl(CPU* c, int) { RET(ioctl((int)c->X[0], (unsigned long)c->X[1], (void*)(uintptr_t)VA(c->SP)[0])); }
 static int guest_image(uint64_t a) {
@@ -287,6 +334,44 @@ static void init_up(int k, CPU* c, uint64_t top, int* dang, int& nd) {
   run_image(k, c, top);
   istate[k] = 2;
 }
+/* _dyld_register_func_for_add_image: the guest's callbacks get every open guest image, then each image a later dlopen brings in,
+   before the initializers of that dlopen run */
+static unsigned char* opened;                                  /* guest images dyld would have mapped so far (under InitLock) */
+static uint64_t* add_fns; static int nadd_fns;
+static void image_added(uint64_t fn, int k) {
+  uint64_t header = IMG[k].lo, slide = IMG[k].slide;
+  gd::call_guest<void, uint64_t, uint64_t>(fn, header, slide);
+}
+static void images_open(int k) {                               /* image k and what it links, breadth first */
+  if (!opened && !(opened = (unsigned char*)calloc((size_t)NIMG + 1, 1))) die("image state allocation failed", (uint64_t)NIMG);
+  if (opened[k]) return;
+  int* fresh = (int*)calloc((size_t)NIMG + 1, sizeof(int));
+  if (!fresh) die("image state allocation failed", (uint64_t)NIMG);
+  int n = 0;
+  opened[k] = 1; fresh[n++] = k;
+  for (int at = 0; at < n; at++)
+    for (int i = 0; i < GD_DLI[fresh[at]].nidep; i++) {
+      int j = GD_DLI[fresh[at]].idep[i];
+      if (j < 0) j = ~j;                                       /* an upward link */
+      if (!opened[j]) { opened[j] = 1; fresh[n++] = j; }
+    }
+  for (int f = 0, fns = nadd_fns; f < fns; f++) for (int i = 0; i < n; i++) image_added(add_fns[f], fresh[i]);
+  free(fresh);
+}
+static void sp_add_image(CPU* c, int k) {
+  InitLock lock;
+  uint64_t fn = c->X[0];
+  int* now = (int*)calloc((size_t)NIMG + 1, sizeof(int));
+  add_fns = (uint64_t*)realloc(add_fns, ((size_t)nadd_fns + 1) * sizeof(uint64_t));
+  if (!now || !add_fns) die("image callback allocation failed", (uint64_t)nadd_fns);
+  int n = 0;
+  for (int i = 0; i < NIMG; i++) if (opened && opened[i]) now[n++] = i;
+  add_fns[nadd_fns++] = fn;
+  for (int i = 0; i < n; i++) image_added(fn, now[i]);
+  free(now);
+  c->X[0] = fn;
+  Gen<&::_dyld_register_func_for_add_image>::call(c, k);       /* the host's own images, now and later */
+}
 static void init_from(int k, CPU* c, uint64_t top) {
   InitLock lock;
   if (GD_NDLI != NIMG) {                                      /* a build without gdyld's tables: load order */
@@ -297,6 +382,7 @@ static void init_from(int k, CPU* c, uint64_t top) {
     }
     return;
   }
+  images_open(k);
   int d1[DANGLE_MAX], d2[DANGLE_MAX], d3[DANGLE_MAX], n1 = 0, n2 = 0, n3 = 0;
   init_up(k, c, top, d1, n1);
   for (int i = 0; i < n1; i++) init_up(d1[i], c, top, d2, n2);
@@ -313,7 +399,13 @@ static void gd_init_paths() {
   if (_NSGetExecutablePath(raw, &sz) == 0 && realpath(raw, gd_exe_path)) {
     dir_of(gd_exe_path, gd_exe_dir);
     char probe[PATH_MAX];
-    snprintf(probe, sizeof probe, "%s/../Resources/recask/image0.bin", gd_exe_dir);
+    const char* live = strstr(gd_exe_path, "/Contents/"); const char* orig = strstr(IMG[0].path, "/Contents/");
+    snprintf(gd_image_dir, sizeof gd_image_dir, "%s/../Resources/recask", gd_exe_dir);
+    snprintf(probe, sizeof probe, "%s/image0.bin", gd_image_dir);
+    if (access(probe, R_OK) && live && orig && !strcmp(live, orig)) {
+      snprintf(gd_image_dir, sizeof gd_image_dir, "%.*s/Contents/Resources/recask/%s", (int)(live - gd_exe_path), gd_exe_path, strrchr(live, '/') + 1);
+      snprintf(probe, sizeof probe, "%s/image0.bin", gd_image_dir);
+    }
     gd_bundle_mode = access(probe, R_OK) == 0;
     if (gd_bundle_mode) {
       snprintf(gd_apple_exe, sizeof gd_apple_exe, "executable_path=%s", gd_exe_path);
@@ -329,7 +421,7 @@ static FILE* open_guest_image(const char* orig) {             /* select one root
   char cand[PATH_MAX];
   if (gd_exe_dir[0]) {
     if (gd_bundle_mode) {
-      snprintf(cand, sizeof cand, "%s/../Resources/recask/%s", gd_exe_dir, base);
+      snprintf(cand, sizeof cand, "%s/%s", gd_image_dir, base);
       return fopen(cand, "rb");
     }
     snprintf(cand, sizeof cand, "%s/%s", gd_exe_dir, base);
@@ -599,6 +691,40 @@ static void sp_fts_children(CPU* c, int) {
 }
 static void sp_fts_close(CPU* c, int) { RET(fts_close((FTS*)(uintptr_t)c->X[0])); }
 static void sp_fts_set(CPU* c, int) { RET(fts_set((FTS*)(uintptr_t)c->X[0], (FTSENT*)(uintptr_t)c->X[1], (int)c->X[2])); }
+
+/* libedit calls hooks the guest stores in its exported variables (rl_startup_hook = f). While a bridged rl_* function runs
+   (gdyld bridge_entry, GD_RL) each one holding guest code is a closure of its type; the guest's value comes back after. A
+   hook the guest installs from inside such a callback reaches libedit at the next call only.
+   The types are what libedit calls, not the header's older VFunction and Function. */
+struct RlHook { void** var; void* (*mk)(uint64_t); const char* name; };
+template<class F> static void* rl_mk(uint64_t g) { return reinterpret_cast<void*>(gd::to_host_fn<F>(g)); }
+static RlHook RL_HOOKS[] = {
+  {nullptr, &rl_mk<char** (*)(const char*, int, int)>, "rl_attempted_completion_function"},
+  {nullptr, &rl_mk<char* (*)(const char*, int)>, "rl_completion_entry_function"},
+  {nullptr, &rl_mk<char* (*)()>, "rl_completion_word_break_hook"},
+  {nullptr, &rl_mk<int (*)(const char*, int)>, "rl_startup_hook"},
+  {nullptr, &rl_mk<int (*)(const char*, int)>, "rl_pre_input_hook"},
+  {nullptr, &rl_mk<int (*)(FILE*)>, "rl_getc_function"},
+  {nullptr, &rl_mk<void (*)()>, "rl_redisplay_function"},
+  {nullptr, &rl_mk<void (*)(char**, int, int)>, "rl_completion_display_matches_hook"},
+  {nullptr, &rl_mk<void (*)(int)>, "rl_prep_term_function"},
+  {nullptr, &rl_mk<void (*)()>, "rl_deprep_term_function"},
+};
+enum { RL_N = sizeof RL_HOOKS / sizeof *RL_HOOKS };
+struct RlSwap {
+  void *g[RL_N], *h[RL_N];
+  RlSwap() {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { for (RlHook& k : RL_HOOKS) k.var = (void**)dlsym(RTLD_DEFAULT, k.name); });
+    for (int i = 0; i < RL_N; i++) {
+      void* v = RL_HOOKS[i].var ? *RL_HOOKS[i].var : nullptr;
+      g[i] = v && guest_code((uint64_t)(uintptr_t)v) ? v : nullptr; h[i] = nullptr;
+      if (g[i]) *RL_HOOKS[i].var = h[i] = RL_HOOKS[i].mk((uint64_t)(uintptr_t)v);
+    }
+  }
+  ~RlSwap() { for (int i = 0; i < RL_N; i++) if (g[i] && *RL_HOOKS[i].var == h[i]) *RL_HOOKS[i].var = g[i]; }
+};
+#define GD_RL(h, n, nm) {&h, 0, Gen<&::n>::fnp(), nm, EK_FN, Gen<&::n>::addr(), nullptr}
 
 /* AudioUnitSetProperty: kAudioUnitProperty_SetRenderCallback (23) and kAudioOutputUnitProperty_SetInputCallback (2005)
    pass an AURenderCallbackStruct {inputProc, inputProcRefCon} through the untyped data buffer, so CoreAudio would call

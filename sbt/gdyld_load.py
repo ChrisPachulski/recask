@@ -329,6 +329,10 @@ def locate(name: str, images: list, chain: list[int]) -> str | None:
         cands = [expand(name, loader, exe)]
     return next((os.path.realpath(c) for c in cands if os.path.isfile(c)), None)
 
+def loaded_as(name: str, images: list) -> int | None:
+    """Index of the first loaded image whose install name is this @rpath name: dyld's last resort when no LC_RPATH leads to a file."""
+    return next((k for k, img in enumerate(images) if img["id"] == name), None) if name.startswith("@rpath/") else None
+
 def host_slice(path: str) -> bool:
     """True for a file with an x86_64 slice (universal or thin): a host image, bound and run natively, never translated."""
     with open(path, "rb") as f: head = f.read(4096)
@@ -388,6 +392,8 @@ def _drain_deps(images: list[dict], by_path: dict[str, int], done: set[int], sta
             if rt is None and (name.startswith(SYSTEM_PREFIXES) or name in host_names):
                 resolved.append(("host", name)); continue
             f = rt or locate(name, images, chain)
+            if f is None and (k := loaded_as(name, images)) is not None:
+                resolved.append(("guest", k)); continue
             if f is None:
                 if kind != "weak": raise FileNotFoundError("%s: required dylib %s not found" % (img["path"], name))
                 resolved.append(("missing", name)); continue
@@ -399,6 +405,23 @@ def _drain_deps(images: list[dict], by_path: dict[str, int], done: set[int], sta
         img["resolved"] = resolved
         stack += [(d[1], chain + [d[1]]) for d in reversed(resolved) if d[0] == "guest" and d[1] not in done]
 
+def extra_order(exe: dict, extras: list[dict]) -> list[dict]:
+    """The dlopen plugins in the given order, except that one bound only by install name (loaded_as) follows the plugin of that name, the only order in which dyld can open both."""
+    named = {img["id"]: k for k, img in reversed(list(enumerate(extras))) if img["id"]}
+    needs = [[named[n] for n, _kind in img["deps"] if n.startswith("@rpath/") and n in named and locate(n, [exe, img], [0, 1]) is None] for img in extras]
+    out: list[int] = []
+    seen: set[int] = set()
+    for first in range(len(extras)):
+        stack = [first]
+        while stack:
+            k = stack[-1]
+            seen.add(k)
+            ahead = next((d for d in needs[k] if d not in seen), None)
+            if ahead is not None: stack.append(ahead); continue
+            stack.pop()
+            if k not in out: out.append(k)
+    return [extras[k] for k in out]
+
 def load_images(exe_path: str, host_names: frozenset = frozenset(), extra_dylibs: list[str] | None = None) -> list[dict]:
     """Main executable then guest dylibs in dyld's load order, plus optional extra_dylibs (dlopen plugins) and their deps."""
     images = [parse_image(exe_path)]
@@ -406,11 +429,11 @@ def load_images(exe_path: str, host_names: frozenset = frozenset(), extra_dylibs
     by_path: dict[str, int] = {images[0]["path"]: 0}
     done: set[int] = set()
     _drain_deps(images, by_path, done, [(0, [0])], host_names)
-    for p in extra_dylibs or ():
-        fp = os.path.realpath(p)
-        if fp in by_path or host_slice(fp): continue
+    extras = [parse_image(p) for p in dict.fromkeys(os.path.realpath(p) for p in extra_dylibs or ()) if p not in by_path and not host_slice(p)]
+    for img in extra_order(images[0], extras):
+        if img["path"] in by_path: continue
         idx = len(images)
-        by_path[fp] = idx; images.append(parse_image(fp))
+        by_path[img["path"]] = idx; images.append(img)
         _drain_deps(images, by_path, done, [(idx, [0, idx])], host_names)
     base, rt_dir = GUEST_BASE, os.path.realpath(GUESTRT)
     for img in images:

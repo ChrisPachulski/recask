@@ -27,7 +27,7 @@ _second:
     ret
 .globl _third
 _third:
-    wfe
+    mrs x0, tpidrro_el0
     ret
 """
 
@@ -79,17 +79,17 @@ def check(tmp: Path) -> None:
         assert summary["sites"] == summary["counts"]["lifted"] > 0
     assert subprocess.run([*cli, "replay", str(corpus[0]), "--max-seconds=0.0000001"], capture_output=True).returncode == 1
     scanned = subprocess.run([*cli, "analyze", str(exe), "--no-host", "--jobs=1", "--output", str(report)], capture_output=True)
-    assert scanned.returncode == 1 and json.loads(scanned.stdout)["pending"]["wfe"] == 1, scanned
+    assert scanned.returncode == 1 and json.loads(scanned.stdout)["pending"]["mrs"] == 1, scanned
     replay = subprocess.run([*cli, "replay", str(report), "--max-pending=1"], capture_output=True)
-    assert replay.returncode == 0 and json.loads(replay.stdout)["pending"] == {"wfe": 1}, replay
+    assert replay.returncode == 0 and json.loads(replay.stdout)["pending"] == {"mrs": 1}, replay
     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
     out = tmp / "early"
     with patch.object(gdyld, "compile_all", side_effect=AssertionError("unexpected compilation")):
         try: gdyld.translate(str(exe), str(out), sdk, require_supported=True)
         except ValueError as exc: assert "unsupported instructions before compilation" in str(exc), exc
-        else: raise AssertionError("strict build accepted wfe")
-    assert compatibility.replay(json.loads((out / "compatibility.json").read_text()))["pending"] == {"wfe": 1}
-    assert compatibility.replay(compatibility.capture(out))["pending"] == {"wfe": 1}
+        else: raise AssertionError("strict build accepted a raw thread pointer read")
+    assert compatibility.replay(json.loads((out / "compatibility.json").read_text()))["pending"] == {"mrs": 1}
+    assert compatibility.replay(compatibility.capture(out))["pending"] == {"mrs": 1}
     assert not (out / "translated").exists()
     next(out.glob("image0_0.c*")).unlink()
     try: compatibility.capture(out)

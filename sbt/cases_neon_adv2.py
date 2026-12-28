@@ -34,7 +34,10 @@ SWEEP_FORMS = [(f"{op} v0.4s, v1.4s, v2.4s", "s", 2) for op in ("fadd", "fsub", 
                ("fmls v0.2d, v1.2d, v2.d[1]", "d", 2), ("scvtf v0.4s, v1.4s", "i", 1), ("ucvtf v0.4s, v1.4s, #5", "i", 1),
                ("scvtf v0.2d, v1.2d, #12", "i", 1), ("ucvtf v0.2d, v1.2d", "i", 1), ("sdot v0.4s, v1.16b, v2.16b", "i", 2),
                ("rshrn v0.8b, v1.8h, #3", "i", 1), ("sshl v0.8h, v1.8h, v2.8h", "i", 2), ("ushl v0.2d, v1.2d, v2.2d", "i", 2),
-               ("tbx v0.16b, {v1.16b, v2.16b}, v2.16b", "i", 2), ("smull2 v0.2d, v1.4s, v2.4s", "i", 2)]
+               ("tbx v0.16b, {v1.16b, v2.16b}, v2.16b", "i", 2), ("smull2 v0.2d, v1.4s, v2.4s", "i", 2)] + \
+              [(f"{op} v0.{t}, v1.{t}, v2.{t}", t[-1], 2) for op in ("fmax", "fmin") for t in ("4s", "2s", "2d")] + \
+              [(f"{op} v0.2s, v1.2s, v2.2s", "s", 2) for op in ("fmaxnm", "fminnm", "faddp")] + [("fsqrt v0.2s, v1.2s", "s", 1)] + \
+              [(f"{op} v0.{t}, v1.{t}, v2.{t}", "i", 2) for op in ("ushl", "sshl") for t in ("4s", "2s")]
 
 ###############
 # packing helpers
@@ -515,4 +518,26 @@ EXTRA = [
          {1: B16}, {1: 0xFFFFFFFFFFFFFFFF, 2: 1, 5: GX, 6: GX}), "flags": True},
 ]
 
-CASES = FP + INTS + PERM + RED + WIDE + LANE + MEMS + EXTRA + sweep(20261016, 4)
+FCM_SCALAR = [(f"{op} {k}0, {k}1, {k}2", k, 2) for op in ("fcmeq", "fcmge", "fcmgt") for k in "sd"] + \
+             [(f"{op} {k}0, {k}1, #0.0", k, 1) for op in ("fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt") for k in "sd"]
+PAIRS32 = [(1.0, 1.0), (1.0, 2.0), (2.0, 1.0), (-0.0, 0.0), (0.0, -0.0), (DEN32, 0.0), (NDEN32, 0.0), (INF, INF), (NINF, INF),
+           (QNAN32, 1.0), (1.0, SNAN32), (QNAN32, QNAN32), (-1.0, -2.0)]
+PAIRS64 = [(1.0, 1.0), (1.0, 2.0), (2.0, 1.0), (-0.0, 0.0), (0.0, -0.0), (DEN64, 0.0), (DEN64 | 1 << 63, 0.0), (INF, INF), (NINF, INF),
+           (QNAN64, 1.0), (1.0, SNAN64), (QNAN64, QNAN64), (-1.0, -2.0)]
+SCALAR_FCM = [c("scalar %s #%d" % (asm, k), asm, {1: (vf32([a, 7.0]) if kind == "s" else vf64([a, 7.0])),
+                                                   2: (vf32([b, 9.0]) if kind == "s" else vf64([b, 9.0]))})
+              for asm, kind, _n in FCM_SCALAR for k, (a, b) in enumerate(PAIRS32 if kind == "s" else PAIRS64)]
+SCALAR_FCM += [c("scalar fcmgt aliased, pxr _gf", ".inst 0x7ee1e401", {0: vf64([2.0, 5.0]), 1: vf64([1.0, 6.0])}),
+               c("scalar fcmgt aliased false", ".inst 0x7ee1e401", {0: vf64([1.0, 5.0]), 1: vf64([1.0, 6.0])}),
+               {**c("NZCV kept across scalar fcmgt", "cmp x1, x2; fcmgt d1, d0, d1; cset x4, lt", {0: vf64([2.0, 5.0]), 1: vf64([1.0, 6.0])},
+                    {1: 1, 2: 0x8000000000000000, 4: GX}), "flags": True}]
+ODD64 = [0.0, -0.0, 1.0, -1.0, INF, NINF, SNAN64, QNAN64, SNAN64 | 1 << 63, DEN64, DEN64 | 1 << 63,
+         0x3FF0000010000000, 0x3FF0000030000000, 0x3FF0000000000001, 0xBFF000001FFFFFFF, 0x3FF0000020000000,   # ties, inexact, exact
+         0x47EFFFFFE0000000, 0x47EFFFFFF0000000, 0x47F0000000000000, 0xFFEFFFFFFFFFFFFF,                       # f32 maximum, overflow
+         0x380FFFFFE0000000, 0x3810000000000000, 0x380FFFFFFFFFFFFF, 0x36A0000000000000, 0x36A8000000000000,   # normal limit, subnormals
+         0x3690000000000000, 0xB690000000000001, 0x3680000000000000]                                            # half, quarter of the least f32
+FCVTXN = [c("%s #%d" % (asm, k), asm, {1: vf64([a, ODD64[k - 1]]), 0: vf32([1.5, -2.5, 3.5, SNAN32])})
+          for asm in ("fcvtxn v0.2s, v1.2d", "fcvtxn2 v0.4s, v1.2d", "fcvtxn s0, d1", "fcvtxn v1.2s, v1.2d", "fcvtxn2 v1.4s, v1.2d")
+          for k, a in enumerate(ODD64)]
+
+CASES = FP + INTS + PERM + RED + WIDE + LANE + MEMS + EXTRA + SCALAR_FCM + FCVTXN + sweep(20261016, 4)

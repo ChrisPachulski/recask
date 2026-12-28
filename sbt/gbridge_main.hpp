@@ -128,6 +128,12 @@ extern "C" void dispatch(CPU* c, uint64_t a) {
   if (uint64_t g = go::clo_target(a)) { dispatch(c, g); return; }    /* a typed ObjC/block closure: its guest code */
   if (uint64_t g = gsw::tramp_target(a)) { dispatch(c, g); return; } /* a Swift record trampoline: its guest code */
   if (const NSlot* s = gd::native_slot(a)) { TlsRestore g{tls_cur}; tls_cur = c; go::host_side(c, [&] { s->call(c, (void*)(uintptr_t)a); }); return; }
+  if (gffi::live()) {                                         /* a libffi closure the guest made (a ctypes callback) */
+    TlsRestore g{tls_cur}; tls_cur = c;
+    bool ran = false;
+    go::host_side(c, [&] { ran = gffi::call(c, a); });
+    if (ran) return;
+  }
   if (const NPair* p = npair_find(a)) { p->f(c); return; }    /* a host value witness recognised before (a site the inline cache misses) */
   if (const char* ui = ui_code((const void*)(uintptr_t)a)) die_name(GD_UI_MARK ": the guest branched into this framework's code", ui);
   bool done = false;
@@ -590,6 +596,23 @@ static void crash_trace(int s, siginfo_t* si, void* uc) {     /* GDYLD_CRASH_TRA
   if (gd_trace) gd_trace_dump();                              /* GDYLD_TRACE_IMPORTS: what ran before the fault (not async-signal-safe; dying anyway) */
   _exit(71);
 }
+static bool lazy_slot(uint64_t a) {                           /* a word of a guest image's lazy symbol pointers: dyld binds it at the first call */
+  for (int k = 0; k < NIMG; k++) {
+    if (a < IMG[k].lo || a - IMG[k].lo >= IMG[k].size) continue;
+    const mach_header_64* h = (const mach_header_64*)(uintptr_t)IMG[k].lo;
+    if (h->magic != MH_MAGIC_64) return false;
+    const load_command* lc = (const load_command*)(h + 1);
+    for (uint32_t i = 0; i < h->ncmds; i++, lc = (const load_command*)((const char*)lc + lc->cmdsize)) {
+      if (lc->cmd != LC_SEGMENT_64) continue;
+      const segment_command_64* sg = (const segment_command_64*)lc;
+      const section_64* s = (const section_64*)(sg + 1);
+      for (uint32_t j = 0; j < sg->nsects; j++)
+        if ((s[j].flags & SECTION_TYPE) == S_LAZY_SYMBOL_POINTERS && a - (s[j].addr + IMG[k].slide) < s[j].size) return true;
+    }
+    return false;
+  }
+  return false;
+}
 int main(int argc, char** argv, char** envp) {
   gd_init_paths();
   size_t pg = (size_t)getpagesize();
@@ -646,6 +669,7 @@ int main(int argc, char** argv, char** envp) {
   }
   for (int i = 0; i < NHB; i++) {
     uint64_t v = impv[HB[i].k];
+    if (!v && !HB[i].weak && ENT[HB[i].k].kind == EK_DYN && lazy_slot(HB[i].addr)) v = GD_IMPORT_BASE + (uint64_t)HB[i].k * GD_IMP_SLOT;   /* only a call stops */
     if (!v && !HB[i].weak) die_name("symbol not found in the host", ENT[HB[i].k].name);
     *(uint64_t*)(uintptr_t)HB[i].addr = v ? v + (uint64_t)HB[i].addend : 0;
   }

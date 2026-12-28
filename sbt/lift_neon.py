@@ -25,6 +25,8 @@ VINT = {"add": "{a}+{b}", "sub": "{a}-{b}", "mul": "{a}*{b}", "and": "{a}&{b}", 
 VNARROW = {"xtn": "{x}", "shrn": "{x}>>{N}", "rshrn": "({x}+{R})>>{N}"}   # mod 2^es: the carry lands above the kept half (N <= es/2)
 FAST = {"fadd": "{a}+{b}", "fsub": "{a}-{b}", "fmul": "{a}*{b}", "fdiv": "{a}/{b}",
         "fmla": "__builtin_elementwise_fma({a},{b},{d})", "fmls": "__builtin_elementwise_fma(-{a},{b},{d})"}   # NaN result iff a NaN input or an invalid op
+WHOLE = {"fmax": "n_vmm{E}({fa},{fb},0)", "fmin": "n_vmm{E}({fa},{fb},1)", "fmaxnm": "n_vmm{E}({fa},{fb},2)", "fminnm": "n_vmm{E}({fa},{fb},3)",
+         "fsqrt": "n_vsqrt{E}({fa})", "ushl": "n_vushl{E}({ua},{ub})", "sshl": "n_vsshl{E}({ua},{ub})"}   # one x86 vector op, same bits as lift_elem's lanes
 BITWISE = {"and", "orr", "eor", "bic", "orn", "mvn", "not", "bit", "bif", "bsl"}
 ELEM = {"add": ("{a}+{b}", "u"), "sub": ("{a}-{b}", "u"), "mul": ("(uint64_t){a}*{b}", "u"),
         "mla": ("{d}+(uint64_t){a}*{b}", "u"), "mls": ("{d}-(uint64_t){a}*{b}", "u"),
@@ -91,7 +93,7 @@ SCALAR = {"shl", "ushr", "sshr", "sli", "sri", "cmeq", "cmhi", "cmhs", "cmgt", "
 SCALAR |= {"facgt", "facge", "sqabs", "sqneg", "sqshlu", "sqrshl", "uqrshl", "sqadd", "sqsub", "uqadd", "uqsub"}
 QDMUL = {"sqdmull": 0, "sqdmlal": 1, "sqdmlsl": -1}
 SCALAR |= set(QDMUL) | {"sqshl", "uqshl", "sqshrn", "uqshrn", "sqshrun", "sqrshrn", "uqrshrn", "sqrshrun",
-           "frint32x", "frint32z", "frint64x", "frint64z"}
+           "frint32x", "frint32z", "frint64x", "frint64z", "fcmeq", "fcmge", "fcmgt", "fcmle", "fcmlt", "fcvtxn"}
 REG_ONLY = {"srshl", "urshl", "sqrshl", "uqrshl"}
 AES_OP = {"aese": 0, "aesd": 1, "aesmc": 2, "aesimc": 3}
 ABS_LONG = ("uabdl", "sabdl", "uabal", "sabal")
@@ -177,6 +179,25 @@ static __attribute__((noinline,cold)) VT n_fixv_##OP##S(VT a,VT b,VT d,VT r,int 
   N_FIXV(S,VT,fdiv,n_fdiv##S(a[j],b[j])) N_FIXV(S,VT,fmla,n_fma##S(d[j],a[j],b[j])) N_FIXV(S,VT,fmls,n_fma##S(d[j],n_fneg##S(a[j]),b[j]))
 N_FIXALL(32,gv4f)
 N_FIXALL(64,gv2d)
+static __attribute__((noinline,cold)) gv4f n_fixmm32(gv4f a,gv4f b,int op){gv4f r; for(int j=0;j<4;j++)r[j]=op==0?n_fmax32(a[j],b[j]):op==1?n_fmin32(a[j],b[j]):op==2?n_fmaxnm32(a[j],b[j]):n_fminnm32(a[j],b[j]); return r;}
+static __attribute__((noinline,cold)) gv2d n_fixmm64(gv2d a,gv2d b,int op){gv2d r; for(int j=0;j<2;j++)r[j]=op==0?n_fmax64(a[j],b[j]):op==1?n_fmin64(a[j],b[j]):op==2?n_fmaxnm64(a[j],b[j]):n_fminnm64(a[j],b[j]); return r;}
+#define N_VMM(S,VT,VI,P,QS) \
+static inline VT n_vmm##S(VT a,VT b,int op){VI an=a!=a, bn=b!=b; \
+  if(__builtin_expect(__builtin_ia32_movmsk##P((VT)(an|bn)),0)){VI ai=(VI)a, bi=(VI)b; \
+    if(op<2||__builtin_ia32_movmsk##P((VT)((an&bn)|(an&~(ai<<QS))|(bn&~(bi<<QS)))))return n_fixmm##S(a,b,op); \
+    a=(VT)((an&bi)|(~an&ai)); b=(VT)((bn&ai)|(~bn&bi));} \
+  return op&1?(VT)((VI)__builtin_ia32_min##P(a,b)|(VI)__builtin_ia32_min##P(b,a)) \
+             :(VT)((VI)__builtin_ia32_max##P(a,b)&(VI)__builtin_ia32_max##P(b,a));}
+N_VMM(32,gv4f,gv4i,ps,9)
+N_VMM(64,gv2d,gv2l,pd,12)
+static __attribute__((noinline,cold)) gv4f n_fixsqrt32(gv4f a){for(int j=0;j<4;j++)a[j]=n_fsqrt32(a[j]); return a;}
+static __attribute__((noinline,cold)) gv2d n_fixsqrt64(gv2d a){for(int j=0;j<2;j++)a[j]=n_fsqrt64(a[j]); return a;}
+static inline gv4f n_vsqrt32(gv4f a){gv4f r=__builtin_ia32_sqrtps(a); return __builtin_expect(__builtin_ia32_movmskps((gv4f)(r!=r)),0)?n_fixsqrt32(a):r;}
+static inline gv2d n_vsqrt64(gv2d a){gv2d r=__builtin_ia32_sqrtpd(a); return __builtin_expect(__builtin_ia32_movmskpd((gv2d)(r!=r)),0)?n_fixsqrt64(a):r;}
+static inline gv4f n_vaddp32(gv4f x,gv4f y){gv4f r=x+y; return __builtin_expect(__builtin_ia32_movmskps((gv4f)(r!=r)),0)?n_fixv_fadd32(x,y,x,r,4):r;}
+static inline gv2d n_vaddp64(gv2d x,gv2d y){gv2d r=x+y; return __builtin_expect(__builtin_ia32_movmskpd((gv2d)(r!=r)),0)?n_fixv_fadd64(x,y,x,r,2):r;}
+static inline gv4u32 n_vushl32(gv4u32 a,gv4u32 b){gv4i s=((gv4i)b<<24)>>24; return (gv4u32)__builtin_ia32_psllv4si((gv4i)a,s)|(gv4u32)__builtin_ia32_psrlv4si((gv4i)a,-s);}
+static inline gv4u32 n_vsshl32(gv4u32 a,gv4u32 b){gv4i s=((gv4i)b<<24)>>24, n=s<0; return (gv4u32)((n&__builtin_ia32_psrav4si((gv4i)a,-s))|(~n&__builtin_ia32_psllv4si((gv4i)a,s)));}
 static inline double n_f32to64(float x){if(x!=x){uint32_t u=n_bits32(x);
   return n_flt64(((uint64_t)(u>>31)<<63)|0x7ff8000000000000ULL|((uint64_t)(u&0x3fffff)<<29));} return (double)x;}
 static inline float n_f64to32(double x){if(x!=x){uint64_t u=n_bits64(x);
@@ -387,6 +408,10 @@ def lift_elem(ins: object, m: str, ops: list) -> str:
         any_nan = "__builtin_ia32_movmsk%s((%s)_m) & %d" % ("ps" if e == 32 else "pd", "gv4f" if e == 32 else "gv2d", (1 << n) - 1)   # lane sign bits: one test
         fix = "_r.%s=n_fixv_%s%d(_a.%s,%s,_d.%s,_r.%s,%d);" % (vt, m, e, vt, bv, vt, vt, n)   # the per-lane ARM results, out of line, plain C convention (preserve_all's vzeroupper clears live YMM uppers)
         body = fast + ["if (__builtin_expect((%s)!=0, 0)) { %s }" % (any_nan, fix)]
+    elif m in WHOLE and n * e >= 64 and (e == 32 or e == 64 and m not in ("ushl", "sshl")):
+        full = {s: "_%s.vf%d" % (s, e) if n * e == 128 else "n_ones_vf32(_%s.vf32,2)" % s for s in "ab"}   # no exception from the unused lanes
+        form = WHOLE[m].format(E=e, fa=full["a"], fb=full["b"], ua="_a.vu32", ub="_b.vu32")
+        body = ["_r.v%s%d=%s;" % ("u" if m in ("ushl", "sshl") else "f", e, form)]
     elif m in VINT and not half and not (b and b[4] >= 0) and (b or "{b}" not in VINT[m]):   # whole-vector integer lanes
         vu = VU[e]
         body = ["_r.%s=%s;" % (vu, "_a.%s^_a.%s" % (vu, vu) if m == "ushr" and imm >= e else VINT[m].format(a="_a." + vu, b="_b." + vu, N=imm))]
@@ -469,6 +494,21 @@ def lift_narrow(ins: object, m: str, ops: list) -> str:
         v = VNARROW[base].format(x="_a." + VU[es], N=imm, R=(1 << (imm - 1)) if imm else 0)
         body = ["{ %s _n=__builtin_convertvector(%s, %s); memcpy(&_r.u64[%d], &_n, 8); }" % (HUT[es // 2], v, HUT[es // 2], int(hi))]
     return finish([("a", a[1]), ("d", d[1])] + ([("b", b[1])] if b else []), "_d" if hi else "{0}", body, 128 if hi else 64, d[1])
+
+def lift_fcvtxn(ins: object, m: str, ops: list) -> str:
+    """fcvtxn/fcvtxn2: f64 to f32 rounded to odd in every FPCR rounding mode; '2' writes the high half, keeps the low."""
+    d, a = vinfo(ins, ops[0]), vinfo(ins, ops[1])
+    hi = m == "fcvtxn2"                                                # the code is here, not in C_HELPERS: every other chunk stays the same
+    lane = ("for(int _j=0;_j<%d;_j++){ uint64_t _x=_a.u64[_j], _m=_x&0x7fffffffffffffffULL; uint32_t _o;"
+            " if(__builtin_expect(_m-0x3810000000000000ULL<0x0fe0000000000000ULL,1))"
+            " _o=(uint32_t)((_m-0x3800000000000000ULL)>>29)|((_m&0x1fffffffULL)!=0);"
+            " else if(_m>=0x47f0000000000000ULL) _o=_m>0x7ff0000000000000ULL?0x7fc00000u|((uint32_t)(_m>>29)&0x3fffffu)"
+            ":_m==0x7ff0000000000000ULL?0x7f800000u:0x7f7fffffu;"
+            " else if(!_m||(__builtin_ia32_stmxcsr()&0x8000u)) _o=0;"  # FPCR.FZ is held as MXCSR.FTZ (gfenv.hpp)
+            " else { unsigned _s=926-(unsigned)(_m>>52); uint64_t _f=(_m&0xfffffffffffffULL)|0x10000000000000ULL;"
+            " _o=_s>63?1u:(uint32_t)(_f>>_s)|((_f<<(64-_s))!=0); }"
+            " _r.u32[_j+%d]=(uint32_t)(_x>>63)<<31|_o; }") % (a[3], a[3] if hi else 0)
+    return finish([("a", a[1]), ("d", d[1])], "_d" if hi else "{0}", [lane], 128 if hi else 32 * a[3], d[1])
 
 def lift_fcvtl(ins: object, m: str, ops: list) -> str:
     """fcvtl/fcvtl2: widen two f32 to f64 or four f16 to f32 (low or high half); NaNs are quieted."""
@@ -554,14 +594,15 @@ def lift_pairwise(ins: object, m: str, ops: list) -> str:
         body = ["_r.u16[%d]=s_fadd16(_a.u16[%d],_a.u16[%d]);" % (j, 2 * j, 2 * j + 1) for j in range(n // 2)]
         body += ["_r.u16[%d]=s_fadd16(_b.u16[%d],_b.u16[%d]);" % (n // 2 + j, 2 * j, 2 * j + 1) for j in range(n // 2)]
         return "{ V128 _a=c->V[%d], _b=c->V[%d], _r={0}; %s %s c->V[%d]=_r; }" % (a[1], b[1], " ".join(body), CLEAR[wbits(d)], d[1])
+    if m == "faddp" and n > 1:                                         # the even and the odd elements of (a, b), added as whole vectors
+        idx = [k if k < n else k - n + 128 // e for k in range(2 * n)] * (128 // (n * e))
+        x, y = ["__builtin_shufflevector(_a.vf%d,_b.vf%d,%s)" % (e, e, ",".join(map(str, idx[odd::2]))) for odd in (0, 1)]
+        return finish([("a", a[1]), ("b", b[1])], "{0}", ["_r.vf%d=n_vaddp%d(%s,%s);" % (e, e, x, y)], wbits(d), d[1])
     cat = [("a", k) for k in range(n)] + [("b", k) for k in range(n)]
     body = []
     for j in range(n):
         (s1, k1), (s2, k2) = cat[2 * j], cat[2 * j + 1]
-        if m == "faddp":
-            body.append("_r.f%d[%d]=n_fadd%d(_%s.f%d[%d],_%s.f%d[%d]);" % (e, j, e, s1, e, k1, s2, e, k2))
-        else:
-            body.append("_r.u%d[%d]=_%s.u%d[%d]+_%s.u%d[%d];" % (e, j, s1, e, k1, s2, e, k2))
+        body.append("_r.u%d[%d]=_%s.u%d[%d]+_%s.u%d[%d];" % (e, j, s1, e, k1, s2, e, k2))
     return finish([("a", a[1]), ("b", b[1])], "{0}", body, wbits(d), d[1])
 
 def lift_reduce(ins: object, m: str, ops: list) -> str:
@@ -712,7 +753,7 @@ DISPATCH = {**{k: lift_elem for k in ELEM}, "orr": lift_imm_or_elem, "bic": lift
             **{k: lift_long for k in LONG}, **{k + "2": lift_long for k in LONG},
             **{k + suffix: lift_qdmul_long for k in QDMUL for suffix in ("", "2")}, "fcadd": lift_fcadd,
             **{k: lift_narrow for k in NARROW}, **{k + "2": lift_narrow for k in NARROW},
-            "fcvtl": lift_fcvtl, "fcvtl2": lift_fcvtl,
+            "fcvtl": lift_fcvtl, "fcvtl2": lift_fcvtl, "fcvtxn": lift_fcvtxn, "fcvtxn2": lift_fcvtxn,
             **{k: lift_perm for k in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "ext", "rev16", "rev32", "rev64")},
             "tbl": lift_tbl, "tbx": lift_tbl, "addp": lift_reduce, "faddp": lift_reduce,
             **{k: lift_reduce for k in ("addv", "uaddlv", "saddlv", "umaxv", "uminv", "smaxv", "sminv")},

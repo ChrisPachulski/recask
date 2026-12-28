@@ -10,7 +10,7 @@ from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLANG, CLANGXX = "/usr/bin/clang", "/usr/bin/clang++"
-BUILD_JOBS = 8
+BUILD_JOBS = int(os.environ.get("GDYLD_BUILD_JOBS") or 8)
 NORETURN_RE = re.compile(r"\s*__attribute__\(\(noreturn\)\)$")        # not valid in an alias; the cast drops it implicitly
 BASE_HEADERS = ["stdio.h", "stdlib.h", "string.h", "strings.h", "math.h", "pthread.h", "unistd.h", "time.h",
                 "sys/utsname.h", "netdb.h", "spawn.h", "execinfo.h", "fenv.h", "crt_externs.h", "sys/clonefile.h", "libproc.h",
@@ -23,7 +23,11 @@ BASE_HEADERS = ["stdio.h", "stdlib.h", "string.h", "strings.h", "math.h", "pthre
                 "mach-o/dyld.h", "aio.h", "libgen.h", "fnmatch.h", "ifaddrs.h", "sys/mount.h", "fts.h", "pwd.h", "iconv.h",
                 "net/if.h", "sys/event.h", "malloc/malloc.h", "poll.h", "sys/sysctl.h", "termios.h",
                 "IOKit/ps/IOPowerSources.h", "IOKit/pwr_mgt/IOPMLib.h", "mach/mach_time.h", "sys/uio.h", "sys/random.h",
-                "mach-o/getsect.h", "CoreAudio/AudioHardwareTapping.h", "CoreAudio/CATapDescription.h"]   # prototypes of imports no other base header declares
+                "mach-o/getsect.h", "CoreAudio/AudioHardwareTapping.h", "CoreAudio/CATapDescription.h",
+                "grp.h", "glob.h", "regex.h", "utime.h", "sys/times.h", "sys/xattr.h", "util.h", "langinfo.h", "ndbm.h", "semaphore.h",
+                "syslog.h", "mach/clock.h", "libkern/OSCacheControl.h"]   # prototypes of imports no other base header declares
+C_HEADERS = ["complex.h", "curses.h", "panel.h", "term.h", "editline/readline.h", "IOKit/graphics/IOGraphicsLib.h"]   # read in a C view only when an
+                                                                       # import needs them: their macros (I, echo, clear) or types break host.cpp
 EXTRA_DECLS = ('extern "C" int __cxa_atexit(void (*)(void *), void *, void *);\n'
                'extern "C" { id objc_retain(id); void objc_release(id); id objc_autorelease(id); id objc_retainAutorelease(id);\n'
                'id objc_retainAutoreleasedReturnValue(id); id objc_autoreleaseReturnValue(id); id objc_retainAutoreleaseReturnValue(id);\n'
@@ -46,11 +50,12 @@ EXTRA_DECLS = ('extern "C" int __cxa_atexit(void (*)(void *), void *, void *);\n
                'void* voucher_adopt(void*); bool _availability_version_check(uint32_t, const void*);\n'
                'int CGSMainConnectionID(void); int CGSSetWindowBackgroundBlurRadius(int, int, int);\n'
                'int TCCAccessPreflight(const void*, const void*); void TCCAccessRequest(const void*, const void*, void (^)(unsigned char));\n'
-               'bool MRMediaRemoteSendCommand(uint32_t, const void*); }\n')
+               'bool MRMediaRemoteSendCommand(uint32_t, const void*); double _Complex __muldc3(double, double, double, double);\n'
+               'float _Complex __mulsc3(float, float, float, float); int __isfinited(double); }\n')
 # fortified string functions; libdispatch's voucher_adopt (voucher_t in, retained voucher_t out), libSystem's
 # _availability_version_check (count, dyld_build_version_t[]: @available), CoreGraphics' window-server connection and
 # window blur (connection, window number, radius), and the private TCC (service, options[, completion(granted)]) and
-# MediaRemote (command, options) entry points programs dlsym; none in a public header
+# MediaRemote (command, options) entry points programs dlsym, and compiler-rt's complex products; none in a public header
 HOST_LANG = "objective-c++"                                      # host.cpp: ObjC runtime, blocks, Foundation headers
 NOESCAPE = "__attribute__((noescape))"                           # a parameter attribute the bridge templates cannot match
 TRAIL_ATTR_RE = re.compile(r"(\s*__attribute__\(\(\w+\)\))+$")   # nothrow etc.: not valid at the end of an alias
@@ -120,7 +125,7 @@ def declared_names(sdk: str, headers: list) -> tuple[set, list]:
     return fn | data, usable
 
 def abi_spelling(t: Any, ci: Any) -> str | None:
-    """A C type spelled as its x86-64 ABI equivalent (same-width integer, void*, float, double, a _Complex of them), else None: a struct or union by value, a function or block pointer (it needs a typed bridge), long double, a vector."""
+    """A C type spelled as its x86-64 ABI equivalent (same-width integer, void*, float, double, a _Complex of them, a pointer to a function of such types), else None: a struct or union by value, a block pointer (it needs a typed bridge), a pointer to a function without a prototype or with one this cannot spell, long double, a vector."""
     K = ci.TypeKind; t = t.get_canonical()
     if t.kind == K.ENUM: t = t.get_declaration().enum_type.get_canonical()
     if t.kind == K.VOID: return "void"
@@ -128,24 +133,31 @@ def abi_spelling(t: Any, ci: Any) -> str | None:
     if t.kind in (K.FLOAT, K.DOUBLE): return t.spelling
     if t.kind in (K.CHAR_S, K.SCHAR, K.SHORT, K.INT, K.LONG, K.LONGLONG): return "int%d_t" % (8 * t.get_size())
     if t.kind in (K.CHAR_U, K.UCHAR, K.USHORT, K.UINT, K.ULONG, K.ULONGLONG): return "uint%d_t" % (8 * t.get_size())
-    if t.kind == K.POINTER: return None if t.get_pointee().get_canonical().kind in (K.FUNCTIONPROTO, K.FUNCTIONNOPROTO) else "void*"
+    if t.kind == K.POINTER:
+        f = t.get_pointee().get_canonical()
+        if f.kind != K.FUNCTIONPROTO: return None if f.kind == K.FUNCTIONNOPROTO else "void*"
+        sp = [abi_spelling(a, ci) for a in [f.get_result(), *f.argument_types()]]
+        if f.is_function_variadic() or None in sp or "(*)" in str(sp[0]): return None
+        return "%s (*)(%s)" % (sp[0], ", ".join(str(s) for s in sp[1:]) or "void")
     if t.kind == K.COMPLEX: return {K.FLOAT: "float _Complex", K.DOUBLE: "double _Complex"}.get(t.element_type.get_canonical().kind)
     return None
 
 def c_view_header(sdk: str, headers: list, wanted: set, defines: list) -> list:
-    """[a generated header] declaring the wanted functions that headers declare in a C view only (a C++ view needs libc++, such as Accelerate's <complex>), each type spelled by abi_spelling; a function abi_spelling cannot spell stays undeclared. [] when none."""
+    """[a generated header] declaring the wanted functions that headers declare in a C view only (a C++ view needs libc++, such as Accelerate's <complex>), each type spelled by abi_spelling, under its C name and under the symbol it links to without a $ suffix (LAPACK's dgesv_ is _dgesv$NEWLAPACK); a function abi_spelling cannot spell stays undeclared. [] when none."""
     import clang.cindex as ci
-    res, decls = run([CLANG, "-print-resource-dir"]).stdout.strip(), {}
+    res = run([CLANG, "-print-resource-dir"]).stdout.strip()
+    decls: dict[str, str] = {}
     for h in headers:
         tu = ci.Index.create().parse("cview.c", args=["-x", "c", "-isysroot", sdk, "-target", "x86_64-apple-macos11", "-resource-dir", res] + defines,
                                      unsaved_files=[("cview.c", "#include <%s>\n" % h)], options=ci.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
         if any(d.severity >= ci.Diagnostic.Error for d in tu.diagnostics): continue   # not C (an Objective-C umbrella)
         for c in tu.cursor.get_children():
-            if c.kind != ci.CursorKind.FUNCTION_DECL or c.spelling not in wanted or c.spelling in decls or c.type.is_function_variadic(): continue
+            if c.kind != ci.CursorKind.FUNCTION_DECL or c.type.kind != ci.TypeKind.FUNCTIONPROTO or c.type.is_function_variadic(): continue
+            new = ({c.spelling, c.mangled_name[1:].partition("$")[0]} & wanted) - decls.keys()
+            if not new: continue
             sp = [abi_spelling(c.type.get_result(), ci)] + [abi_spelling(a, ci) for a in c.type.argument_types()]
-            if all(s is not None for s in sp):
-                sps = [s for s in sp if s is not None]
-                decls[c.spelling] = "%s %s(%s);" % (sps[0], c.spelling, ", ".join(sps[1:]) or "void")
+            if None in sp or "(*)" in str(sp[0]): continue
+            decls.update({n: "%s %s(%s);" % (sp[0], n, ", ".join(str(s) for s in sp[1:]) or "void") for n in new})
     if not decls: return []
     body = "#include <stdint.h>\n" + "".join(decls[n] + "\n" for n in sorted(decls))
     out = os.path.join(HERE, "build", "cview_%s.h" % hashlib.sha256(body.encode()).hexdigest()[:16])
@@ -293,7 +305,7 @@ def objc_fnparams(sdk: str, headers: list) -> list[tuple]:
             elif m._kind_id == 14 and (fn_pointer(m.type) or blk_pointer(m.type)) and prop_setter(m):   # property: its setter's only parameter
                 out.add((owner, prop_setter(m), int("class" in [t.spelling for t in m.get_tokens()]), 0, m.type.get_canonical().spelling))
     generic = ("void (*)()", "void (*)(void)")                         # IMP-like: the real type comes from elsewhere, stays loud
-    return sorted((v for v in out if v[4] not in generic), key=lambda v: (v[1], v[0], v[2], v[3]))
+    return sorted((v for v in out if v[4] not in generic), key=lambda v: (v[1], v[0], *v[2:]))
 
 def compiling_types(sdk: str, headers: list, types: list[str]) -> set[str]:
     """The C++ type spellings that compile after host.cpp's headers (one alias per line; a failing line drops its type)."""

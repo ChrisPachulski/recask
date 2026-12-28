@@ -12,12 +12,12 @@ Rosetta 2 lets a Mac with Apple silicon run Intel apps. It does not run the othe
 Hand an Intel Mac a program built only for arm64 and it answers `Bad CPU type in executable`, and that is the end of it.
 
 Recask is a static binary translator that turns that program into a native x86-64 executable.
-It lifts the program and its arm64 dylibs to C, compiles that C for x86-64, and links one executable that calls the Intel Mac's own system libraries.
+It lifts the program and its arm64 dylibs to C, compiles that C for x86-64, and links an executable that calls the Intel Mac's own system libraries.
 No emulator rides along: the arm64 bytes stay mapped as data and never execute.
 In the code and these docs, the translated program is the guest and the Intel Mac's native side is the host.
 
-<p align="center"><img alt="Hex's first-run screen, translated, on an Intel iMac" src="docs/demo/hex.png" width="700"></p>
-<p align="center"><sub>Hex 3.3.0, an Apple-silicon-only release, translated on an Intel iMac (<a href="#what-it-runs">the run</a>).</sub></p>
+<p align="center"><img alt="Blender 5.3.1" src="docs/demo/blender.png" width="900"></p>
+<p align="center"><sub>Blender 5.3.1, an Apple-silicon-only release, on an Intel iMac (<a href="#blender-53-with-its-window">details</a>).</sub></p>
 
 ## Features
 
@@ -25,7 +25,7 @@ In the code and these docs, the translated program is the guest and the Intel Ma
 - **Apps, not only commands** — with `--ui-guard-off`, AppKit, Metal and CoreAudio calls reach the Intel Mac's own frameworks.
 - **Byte-identical on real software** — translated SQLite matches a native build byte for byte; LLVM's arm64-only clang 23 writes the same objects as on Apple silicon.
 - **Measured speed** — SQLite's suite runs in 1.5 times the native time; translated clang compiles SQLite in 3.3 times Apple's native clang's time.
-- **The whole load graph** — the program and its arm64 dylibs, C++ runtime included, become one `translated` executable; dependencies with an x86-64 slice run natively.
+- **The whole load graph** — the program and its arm64 dylibs, C++ runtime included, become one `translated` executable, split if huge; dependencies with an x86-64 slice run natively.
 - **Typed calls into macOS** — C functions the SDK declares are bridged with their prototypes' types; `printf` and `objc_msgSend` have hand-written bridges.
 - **Objective-C, blocks, Swift and C++** — guest classes join the host runtime, guest blocks become host blocks, Swift imports use swiftc's signatures, C++ exceptions unwind.
 - **Loud stops** — what a translation cannot run stops with a `FATAL:` line and exit status 70; the gaps that change output instead are in [docs/limits.md](docs/limits.md).
@@ -130,27 +130,36 @@ The [compatibility matrix](docs/qualification.md) distinguishes linking, startup
 
 Run `examples/portable/run.sh` to build native Intel and ARM64 copies of Lua and zlib from checksum-verified sources, translate the ARM64 binaries, and compare their output. See [performance budgets](docs/testing.md#performance-budgets) to compare individual kernels with a prior run.
 
-Four programs, each with a script under `examples/` that downloads its inputs at pinned hashes and checks the result.
+Five programs, each with a script under `examples/` that downloads its inputs, verifies their hashes and checks the result.
 The numbers are from an Intel iMac (Core i9-10910, AMD Radeon Pro 5700).
 
-- **[Hex](#hex-an-app-released-only-for-apple-silicon)**, a dictation app released for Apple silicon only, opens its windows and draws them.
+- **[Blender 5.3](#blender-53-with-its-window)**, whose macOS downloads are for Apple silicon only, opens its full window and renders with EEVEE and Cycles.
 - **[LLVM's clang 23](#llvms-clang-23)**, released for Apple silicon only, builds SQLite with objects byte-identical to Apple silicon's.
 - **[SQLite](#sqlite-byte-for-byte)** gives byte-identical output to a native x86-64 build and runs SQLite's suite in 1.5 times the native time.
+- **[Hex](#hex-an-app-released-only-for-apple-silicon)**, a dictation app released for Apple silicon only, opens its windows and draws them.
 - **[Apple's MLX](#apples-mlx)** trains a small network to the same loss and accuracy, digit for digit, as on Apple silicon.
 
-### Hex, an app released only for Apple silicon
+### Blender 5.3, with its window
 
-Hex 3.3.0 is an MIT-licensed dictation app; its official macOS release holds an arm64 executable only.
-[examples/hex/run.sh](examples/hex/run.sh) downloads that release at a pinned hash, translates its executable with `--ui-guard-off`, puts the translation in a copy of the app bundle, and runs it.
+Blender 4.5 was the last release with an [official Intel Mac version](https://devtalk.blender.org/t/deprecation-and-removal-of-macos-intel-builds-in-blender-5-0/38835). The downloads of Blender 5 for macOS are for Apple silicon only.
+[examples/blender](examples/blender/README.md) downloads the official 5.3.1 release, checks its published hash and its signature, and translates the program with its libraries and Python modules:
+
+```sh
+sbtenv/bin/python examples/blender/run.py build 5.3.1 --window
+```
 
 <details>
 <summary>What the run shows</summary>
 
-- Hex starts its local API, its dictation and meeting workers and its update check, opens its main window and overlay panels, and draws its first-run screen (the image at the top) with the AMD GPU.
-- [examples/hex/framegrab.m](examples/hex/framegrab.m), loaded into the app, writes the first frame each of its Metal layers presents (up to eight) to a PNG. It reads the GPU texture, not the screen, so it needs no Screen Recording permission; that is where the image comes from.
-- The script passes when Hex is still running after `HEX_SECONDS` (30 by default) and one of its windows drew pixels.
-- A first translation takes about 45 minutes and 5.3 GB of memory on this Mac. It leaves 661 instructions Recask stops on if they run; none ran.
-- Dictation itself is not exercised.
+- The picture at the top is an unedited picture of that window. The translated Cycles rendered the scene live in it, on the CPU, in about 11 minutes.
+- The build passes only when Blender saves and reopens a mesh, imports all 153 native modules of its Python, installs and enables an extension, and draws a lit cube in its window with both EEVEE and Cycles.
+- EEVEE draws on this Mac's AMD GPU. Blender 5.3.1 reads its G-buffer in a way that only Apple's GPUs support, so Recask rewrites that shader while the program runs.
+- Cycles runs on the CPU only, and more slowly than a native build: a 960 by 540 test render takes about 8.7 s, and 1.4 s in Blender 4.5.18, the last official Intel version.
+- A first translation takes about two and a half hours on this Mac, and needs at least 64 GiB of free disk space. It leaves no instruction unsupported.
+- Sculpting and EEVEE's planar light probes are not tested. Extensions that bring their own arm64 modules do not load.
+- Blender 5 can also be compiled for Intel Macs from source, together with its dependencies. The point here is that the released program runs.
+
+The scene is not part of this repository. Its cask and tap were generated with [Higgsfield](https://higgsfield.ai), and its wood, stone and light are photographs from [Poly Haven](https://polyhaven.com) (CC0).
 
 </details>
 
@@ -190,6 +199,24 @@ It downloads the SQLite amalgamation and `speedtest1.c` at pinned hashes, builds
 
 On the same Intel iMac, suite.sql takes 0.5 s as a native x86-64 build and 0.76 s translated (about 1.5 times as long), whether Apple clang 17 (what `run.sh` uses on an Intel Mac) or Apple clang 21 built the arm64 binary.
 With a profile from a run of speedtest1's SQL (`GDYLD_PGO`, [docs/environment.md](docs/environment.md)) and `GDYLD_LTO=thin`, it takes 0.68 s.
+
+</details>
+
+### Hex, an app released only for Apple silicon
+
+Hex 3.3.0 is an MIT-licensed dictation app; its official macOS release holds an arm64 executable only.
+[examples/hex/run.sh](examples/hex/run.sh) downloads that release at a pinned hash, translates its executable with `--ui-guard-off`, puts the translation in a copy of the app bundle, and runs it.
+
+<p align="center"><img alt="Hex's first-run screen, translated, on an Intel iMac" src="docs/demo/hex.png" width="420"></p>
+
+<details>
+<summary>What the run shows</summary>
+
+- Hex starts its local API, its dictation and meeting workers and its update check, opens its main window and overlay panels, and draws its first-run screen (the image above) with the AMD GPU.
+- [examples/hex/framegrab.m](examples/hex/framegrab.m), loaded into the app, writes the first frame each of its Metal layers presents (up to eight) to a PNG. It reads the GPU texture, not the screen, so it needs no Screen Recording permission; that is where the image comes from.
+- The script passes when Hex is still running after `HEX_SECONDS` (30 by default) and one of its windows drew pixels.
+- A first translation takes about 45 minutes and 5.3 GB of memory on this Mac. It leaves 661 instructions Recask stops on if they run; none ran.
+- Dictation itself is not exercised.
 
 </details>
 
@@ -266,7 +293,7 @@ At start, `translated` maps the guest images at fixed addresses from `0x24000000
 
 ## Run the tests
 
-A bed is a test runner under `tests/` (the instruction-level ones are in `sbt/`).
+A bed is a test runner under `tests/` (the instruction-level ones are in `sbt/`, and a few checks are in `tools/`).
 Most beds build each program for arm64 and x86-64, translate the arm64 build, and compare its stdout and exit status with the native run.
 
 ```sh

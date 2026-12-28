@@ -31,7 +31,7 @@ cat > "$findings/Info.plist" <<'PLIST'
 PLIST
 printf '%s\n' \
   '#include <stdio.h>' \
-  '__attribute__((used, noinline)) void unsupported_probe(void) { __asm__ volatile("wfe"); }' \
+  '__attribute__((used, noinline)) void unsupported_probe(void) { __asm__ volatile("mrs x0, TPIDRRO_EL0" ::: "x0"); }' \
   'int main(void) { puts("findings fixture"); return 0; }' |
   clang -arch arm64 -O1 -x c - -o "$findings/MacOS/Findings"
 
