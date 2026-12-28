@@ -23,10 +23,24 @@ int dep_val(int x) { return dep_inited * 100 + x; }
 """
 
 PLUG_SRC = r"""
+#include <dlfcn.h>
+#include <limits.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 extern int dep_val(int x);
 static int plug_inited = 0;
+/* the plugin reports its path in the moved app and finds files from there */
+int plug_place(void) {
+  Dl_info me;
+  char near[PATH_MAX];
+  if (!dladdr((void*)plug_place, &me) || !me.dli_fname) return 1;
+  const char* app = strstr(me.dli_fname, "/Moved.app/Contents/PlugIns/libplug.dylib");
+  printf("plug_path=%s\n", app ? app : me.dli_fname); fflush(stdout);
+  snprintf(near, sizeof near, "%.*s/../Frameworks/libdep.dylib", (int)(strrchr(me.dli_fname, '/') - me.dli_fname), me.dli_fname);
+  if (access(near, R_OK)) return 2;
+  return dladdr((void*)dep_val, &me) && !access(me.dli_fname, R_OK) ? 0 : 3;
+}
 __attribute__((constructor)) static void plug_ctor(void) { usleep(100000); plug_inited++; printf("plug_ctor\n"); fflush(stdout); }
 int plug_run(int x) { return dep_val(x) + plug_inited * 10; }
 """
@@ -84,6 +98,8 @@ int main(void) {
   if (!h) { printf("dlopen failed: %s\n", dlerror()); return 4; }
   int (*fn)(int) = (int (*)(int))dlsym(h, "plug_run");
   if (!fn) { printf("dlsym failed: %s\n", dlerror()); return 5; }
+  int (*place)(void) = (int (*)(void))dlsym(h, "plug_place");
+  if (!place || place()) return 14;
   if (dlsym(RTLD_DEFAULT, "plug_run")) return 8;
   if (!dlopen(plugin, RTLD_NOW | RTLD_GLOBAL)) return 9;
   if (!dlsym(RTLD_DEFAULT, "plug_run")) return 10;
@@ -196,6 +212,13 @@ def test_bundle_portable(tmp: str) -> list[tuple[str, str]]:
     rows.append(verdict("moved_app_match_oracle", trans.returncode == oracle.returncode and trans.stdout == oracle.stdout,
                         "exit=%d vs %d | out=%r vs %r | err=%r" % (
                             trans.returncode, oracle.returncode, trans.stdout, oracle.stdout, trans.stderr.strip())))
+
+    nested_app = os.path.join(tmp, "Outer.app", "Contents", "Helpers", "Moved.app")
+    os.makedirs(os.path.dirname(nested_app))
+    shutil.move(moved_app, nested_app)
+    nested = run([os.path.join(nested_app, "Contents", "MacOS", "Demo")])
+    rows.append(verdict("app_inside_app", nested.returncode == 0 and nested.stdout == oracle.stdout,
+                        "exit=%d out=%r err=%r" % (nested.returncode, nested.stdout, nested.stderr.strip())))
 
     cli_arm = os.path.join(tmp, "cli_arm64")
     cli_x86 = os.path.join(tmp, "cli_x86")

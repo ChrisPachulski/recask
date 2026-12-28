@@ -76,12 +76,13 @@ static void sp_find_unwind(CPU* c, int) {
     if (c->X[0] - IMG[k].lo < IMG[k].size) { *o = GdUnwindSections{IMG[k].lo, IMG[k].ehf, IMG[k].ehf_len, IMG[k].cu, IMG[k].cu_len}; RET(1); return; }
   RET(0);
 }
+static const char** gd_path;                                  /* each guest image's path as the guest sees it: in the live .app when packaged */
 /* a guest address, as dyld answers (APIs::dladdr, MachOLoaded::findClosestSymbol) from the image as mapped: the header is
    __dso_handle; else the closest symbol at or below it among the image's global and local (non-debug) symbols of the
    section that holds it; none (a stripped image, a string literal) leaves the name null rather than naming a neighbour */
 static void guest_dladdr(int k, uint64_t a, Dl_info* o) {
   const uint64_t lo = IMG[k].lo, slide = IMG[k].slide, ua = a - slide;
-  *o = Dl_info{IMG[k].path, (void*)(uintptr_t)lo, nullptr, nullptr};
+  *o = Dl_info{gd_path[k], (void*)(uintptr_t)lo, nullptr, nullptr};
   if (a == lo) { o->dli_sname = "__dso_handle"; o->dli_saddr = (void*)(uintptr_t)lo; return; }
   const mach_header_64* mh = (const mach_header_64*)(uintptr_t)lo;
   if (mh->magic != MH_MAGIC_64) return;
@@ -223,7 +224,7 @@ static bool gd_bundle_mode;                                   /* true when gd_im
                                                                  helper program at its original place in the .app, Contents/Resources/recask/<name> */
 static void gd_init_paths();                                  /* called at start of main() before guest images load */
 static void sp_NSGetExecutablePath(CPU* c, int) {            /* the guest executable's path, or the live .app path when packaged */
-  const char* ep = gd_bundle_mode && gd_exe_path[0] ? gd_exe_path : IMG[0].path;
+  const char* ep = gd_path[0];
   uint32_t* size = (uint32_t*)(uintptr_t)c->X[1];
   size_t n = strlen(ep) + 1;
   if (n > *size) { *size = (uint32_t)n; RET(-1); return; }
@@ -393,6 +394,31 @@ static void dir_of(const char* p, char* out) {                /* out: PATH_MAX b
   char* s = strrchr(out, '/');
   if (s) *s = 0; else strlcpy(out, ".", PATH_MAX);
 }
+/* length of the .app's own path at the start of the original and the live executable path: both end in the same
+   /Contents/... directory (an .app may sit inside another one, so the first /Contents/ need not be its own) */
+static bool app_roots(size_t* orig, size_t* live) {
+  char od[PATH_MAX]; dir_of(IMG[0].path, od);
+  const size_t n = strlen(gd_exe_dir);
+  for (const char* t = od; (t = strstr(t, "/Contents/")); t++)
+    if (size_t m = strlen(t); m <= n && !strcmp(gd_exe_dir + n - m, t)) { *orig = (size_t)(t - od); *live = n - m; return true; }
+  return false;
+}
+static void gd_live_paths() {                                 /* image paths inside the original .app move with it */
+  size_t from = 0, to = 0;
+  gd_path = (const char**)calloc((size_t)NIMG, sizeof *gd_path);
+  if (!gd_path) gd_die("out of memory for image paths", (uint64_t)NIMG);
+  const bool moved = gd_bundle_mode && app_roots(&from, &to);
+  for (int k = 0; k < NIMG; k++) {
+    const char* p = IMG[k].path;
+    char* live = nullptr;
+    if (gd_bundle_mode && k == 0) p = gd_exe_path;
+    else if (moved && !strncmp(p, IMG[0].path, from) && p[from] == '/') {
+      if (asprintf(&live, "%.*s%s", (int)to, gd_exe_path, p + from) < 0) gd_die("out of memory for image paths", (uint64_t)k);
+      p = live;
+    }
+    gd_path[k] = p;
+  }
+}
 static void gd_init_paths() {
   uint32_t sz = (uint32_t)PATH_MAX;
   char raw[PATH_MAX];
@@ -412,6 +438,7 @@ static void gd_init_paths() {
       g_apple[0] = gd_apple_exe;
     }
   }
+  gd_live_paths();
 }
 static FILE* open_guest_image(const char* orig) {             /* select one root on image zero for the entire build */
   static bool use_build_dir;
@@ -430,35 +457,18 @@ static FILE* open_guest_image(const char* orig) {             /* select one root
   use_build_dir = true;
   return fopen(orig, "rb");
 }
-static bool bundle_remap(const char* orig, char* out) {       /* remap .../Orig.app/Contents/X -> .../Live.app/Contents/X */
-  if (!gd_bundle_mode) return false;
-  const char* live_c = strstr(gd_exe_path, "/Contents/");
-  const char* orig_c = strstr(orig, "/Contents/");
-  if (!live_c || !orig_c) return false;
-  snprintf(out, PATH_MAX, "%.*s%s", (int)(live_c - gd_exe_path), gd_exe_path, orig_c);
-  return true;
-}
 static void dl_expand(const char* p, int img, char* out) {    /* @loader_path of guest image img, @executable_path of the guest */
-  char d[PATH_MAX], tmp[PATH_MAX];
+  char d[PATH_MAX];
   if (!strncmp(p, "@loader_path", 12)) {
-    const char* base = (gd_bundle_mode && img == 0) ? gd_exe_path : bundle_remap(IMG[img].path, tmp) ? tmp : IMG[img].path;
-    dir_of(base, d); snprintf(out, PATH_MAX, "%s%s", d, p + 12);
+    dir_of(gd_path[img], d); snprintf(out, PATH_MAX, "%s%s", d, p + 12);
   } else if (!strncmp(p, "@executable_path", 16)) {
-    dir_of(gd_bundle_mode && gd_exe_path[0] ? gd_exe_path : IMG[0].path, d); snprintf(out, PATH_MAX, "%s%s", d, p + 16);
+    dir_of(gd_path[0], d); snprintf(out, PATH_MAX, "%s%s", d, p + 16);
   } else strlcpy(out, p, PATH_MAX);
 }
 static int dl_try(const char* cand, char* first) {            /* guest image at this path, else -1; first: the first file that exists */
   char r[PATH_MAX];
   if (!realpath(cand, r)) return -1;
-  for (int k = 0; k < NIMG; k++) if (!strcmp(r, IMG[k].path)) return k;
-  if (gd_bundle_mode) {
-    const char* rc = strstr(r, "/Contents/");
-    if (rc)
-      for (int k = 0; k < NIMG; k++) {
-        const char* ic = strstr(IMG[k].path, "/Contents/");
-        if (ic && !strcmp(rc, ic)) return k;
-      }
-  }
+  for (int k = 0; k < NIMG; k++) if (!strcmp(r, gd_path[k]) || !strcmp(r, IMG[k].path)) return k;
   if (!first[0]) strlcpy(first, r, PATH_MAX);
   return -1;
 }
