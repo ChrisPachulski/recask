@@ -19,6 +19,8 @@ BASE = 'https://mirrors.dotsrc.org/blender/release/'
 VERSION = r'[0-9]+\.[0-9]+\.[0-9]+'
 EXE = 'Intel.app/Contents/MacOS/Blender'
 WINDOW = 'window'   # marks an attempt built with --window
+# Files that Python caches inside the app would break its signature. Blender's own Python ignores PYTHONDONTWRITEBYTECODE.
+NO_CACHE = ('--python-expr', 'import sys; sys.dont_write_bytecode = True')
 MACHO = (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
 KINDS = {1: 'object file for building extensions, never loaded', 2: 'separate program, not a module of the Blender process',
          6: 'library', 8: 'bundle not named as a Python module, so opening it by path fails'}
@@ -110,6 +112,10 @@ def interpreter(app: Path) -> Path:
     found, = app.glob('Contents/Resources/[0-9]*.[0-9]*/python/bin/python3.[0-9]*')
     return found
 
+def check_signature(app: Path) -> None:
+    """The app holds exactly the files it was signed with."""
+    subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)
+
 def add_interpreter(source: Path, app: Path, folder: Path) -> None:
     """Translate the Python program with its lib-dynload modules and put it at its place in the built app, with its images under recask/<name>."""
     program = interpreter(source)
@@ -124,7 +130,7 @@ def add_interpreter(source: Path, app: Path, folder: Path) -> None:
         shutil.copy2(path, interpreter(app).parent / path.name)
     shutil.copy2(folder / 'translated', interpreter(app))
     subprocess.run(['codesign', '--force', '--deep', '--sign', '-', app], check=True)
-    subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)
+    check_signature(app)
 
 def module_name(path: Path) -> str:
     """The dotted import name of a module under lib-dynload or site-packages."""
@@ -176,7 +182,7 @@ def left_out(app: Path, translated: set[str]) -> list[str]:
 def headless(exe: Path, script: str, args: list[str | Path], log: Path) -> tuple[int, list[str]]:
     """Exit status and output lines of one Blender script run."""
     with log.open('w') as output:
-        code = subprocess.run([exe, '--background', '--factory-startup', '--disable-autoexec',
+        code = subprocess.run([exe, '--background', '--factory-startup', '--disable-autoexec', *NO_CACHE,
                                '--python-exit-code', '1', '--python', HERE / script, '--', *args],
                               stdout=output, stderr=subprocess.STDOUT, timeout=900).returncode
     return code, log.read_text(errors='replace').splitlines()
@@ -210,7 +216,7 @@ def check_extensions(exe: Path, folder: Path) -> None:
         for args in (['build', '--source-dir', source, '--output-dir', repo], ['server-generate', '--repo-dir', repo],
                      ['repo-remove', 'blender_org'], ['repo-add', '--name', 'recask', '--url', (repo / 'index.json').as_uri(), 'recask'],
                      ['sync'], ['install', '--enable', 'recask.recask_probe']):
-            code = subprocess.run([exe, '--online-mode', '--command', 'extension', *args], stdout=log, stderr=subprocess.STDOUT, timeout=900,
+            code = subprocess.run([exe, '--online-mode', *NO_CACHE, '--command', 'extension', *args], stdout=log, stderr=subprocess.STDOUT, timeout=900,
                                   env={**os.environ, 'BLENDER_USER_RESOURCES': str(user), 'PYTHONDONTWRITEBYTECODE': '1'}).returncode
             if code:
                 raise RuntimeError(f'extension {args[0]} exited {code}, see {log.name}')
@@ -223,7 +229,7 @@ def check_window(exe: Path, folder: Path, scene: Path | None = None) -> None:
     folder.mkdir()
     log = folder / 'window.log'
     with log.open('w') as output:
-        code = subprocess.run([exe, '--factory-startup', '--window-geometry', '60', '60', '1500', '950', '--python', HERE / 'window.py',
+        code = subprocess.run([exe, '--factory-startup', *NO_CACHE, '--window-geometry', '60', '60', '1500', '950', '--python', HERE / 'window.py',
                                '--', folder, *([scene] if scene else [])], stdout=output, stderr=subprocess.STDOUT, timeout=4500,
                               env={**os.environ, 'BLENDER_USER_RESOURCES': str(folder / 'user'), 'PYTHONDONTWRITEBYTECODE': '1'}).returncode
     if code or not re.search(r'^RECASK_WINDOW_OK ', log.read_text(errors='replace'), re.M):
@@ -267,6 +273,7 @@ def build(version: str, work: Path, window: bool = False) -> None:
     (trial / 'left-out.txt').write_text('\n'.join(rows) + '\n')
     print(len(rows), 'native files under Resources were not translated:', *rows, sep='\n  ', flush=True)
     smoke(trial / EXE, version, trial)
+    check_signature(trial / 'Intel.app')   # the checks left the app as built
     (trial / 'PASS').touch()
 
 def command(args: list[str], work: Path) -> None:

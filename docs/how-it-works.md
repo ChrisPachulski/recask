@@ -105,7 +105,7 @@ When `translated` starts, its `main()` in `sbt/gbridge_main.hpp`:
 
 When `main` returns, the thread-local destructors run and the process exits with `main`'s return value.
 Guest threads run on host threads, and each one gets a guest stack of the size its attributes ask for.
-`_NSGetExecutablePath` returns the live executable path for a packaged application and the original guest path for a standalone translation.
+`_NSGetExecutablePath` returns the live executable path for a packaged application and the original guest path for a standalone translation. `dladdr` reports the path of each guest image by the same rule.
 
 ## Diagnostic tools
 

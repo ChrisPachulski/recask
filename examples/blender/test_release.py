@@ -165,13 +165,15 @@ with TemporaryDirectory() as name:
         (work / 'build-1/compatibility.json').write_text(json.dumps({'images': [{'sha256': value} for value in done]}))
 
     with patch.object(r, 'prepare', return_value=app), patch.object(r, 'smoke') as smoke, \
-            patch.object(r, 'add_interpreter', side_effect=python_built), \
+            patch.object(r, 'add_interpreter', side_effect=python_built), patch.object(r, 'check_signature') as signature, \
             patch.object(r.subprocess, 'run', side_effect=translate) as run, patch.object(r.shutil, 'disk_usage') as disk:
         disk.return_value.free = 2**40
         r.build('5.3.1', root)
         command = run.call_args.args[0]
         assert [a for a in command if str(a).startswith('--extra-dylib=')] == [f'--extra-dylib={p}' for p in [*r.extensions(app), *r.opened(app)]]
         assert '--no-gpu' in command and smoke.call_count == 1
+        written, = root.glob('5.3.1-*/PASS')
+        signature.assert_called_once_with(written.parent / 'Intel.app')
         written, = root.glob('5.3.1-*/left-out.txt')
         assert 'python.o' in written.read_text() and 'python3.13' not in written.read_text()
         assert not list(root.glob(f'5.3.1-*/{r.WINDOW}'))
